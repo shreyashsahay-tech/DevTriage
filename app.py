@@ -1,0 +1,340 @@
+﻿import platform
+import sys
+
+import streamlit as st
+
+# ---------------- MODULE IMPORTS ----------------
+
+from core.scanner import run_full_scan
+from core.diagnostics import DiagnosticsEngine, Severity
+from core.analyzer import analyze_diagnostics
+from database.db import DatabaseManager, quick_store_scan
+
+# ---------------- PAGE CONFIGURATION ----------------
+
+st.set_page_config(
+    page_title="DevTriage | Developer Environment Doctor",
+    page_icon="🩺",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+
+# ---------------- CUSTOM STYLING ----------------
+
+st.markdown("""
+<style>
+    .stApp {
+        background-color: #0b0d10;
+        color: #e5e7eb;
+    }
+
+    [data-testid="stSidebar"] {
+        background-color: #11151b;
+        border-right: 1px solid #252b34;
+    }
+
+    .main-title {
+        font-size: 38px;
+        font-weight: 750;
+        letter-spacing: -1.5px;
+        color: #f4f4f5;
+    }
+
+    .subtitle {
+        color: #9299a5;
+        font-size: 15px;
+        margin-bottom: 28px;
+    }
+
+    .panel {
+        background: #141920;
+        border: 1px solid #252d38;
+        border-radius: 12px;
+        padding: 20px;
+        margin-bottom: 15px;
+    }
+
+    .muted {
+        color: #9299a5;
+        font-size: 13px;
+    }
+
+    div.stButton > button {
+        background: #d4f36a;
+        color: #10140a;
+        border: none;
+        border-radius: 8px;
+        font-weight: 650;
+        min-height: 42px;
+    }
+
+    div.stButton > button:hover {
+        background: #c2e45a;
+        color: #10140a;
+        border: none;
+    }
+
+    h1, h2, h3 {
+        color: #f4f4f5 !important;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+
+# ---------------- SIDEBAR ----------------
+
+with st.sidebar:
+    st.markdown("## 🩺 DevTriage")
+    st.caption("DEVELOPER ENVIRONMENT DOCTOR")
+
+    st.divider()
+
+    st.markdown("### Navigation")
+    st.markdown("◈  Dashboard")
+    st.markdown("◷  Diagnostics")
+    st.markdown("⚙  Settings")
+
+    st.divider()
+
+    st.caption("VERSION 0.1.0")
+    st.caption("Built for developers.")
+
+
+# ---------------- HEADER ----------------
+
+st.markdown(
+    '<div class="main-title">Developer Dashboard</div>',
+    unsafe_allow_html=True,
+)
+
+st.markdown(
+    '<div class="subtitle">'
+    'Understand your environment. Detect problems. Fix them.'
+    '</div>',
+    unsafe_allow_html=True,
+)
+
+
+# ---------------- SYSTEM INFORMATION ----------------
+
+st.markdown("### System Overview")
+
+col1, col2, col3 = st.columns(3)
+
+with col1:
+    st.markdown("**OPERATING SYSTEM**")
+    st.markdown(f"🖥️ {platform.system()} {platform.release()}")
+
+with col2:
+    st.markdown("**PYTHON VERSION**")
+    st.markdown(f"🐍 {platform.python_version()}")
+
+with col3:
+    st.markdown("**ARCHITECTURE**")
+    st.markdown(f"⚙️ {platform.machine()}")
+
+
+st.divider()
+
+
+# ---------------- ENVIRONMENT DIAGNOSTICS ----------------
+
+st.markdown("### Environment Diagnostics")
+
+st.caption("Check whether essential development tools are accessible.")
+
+# Initialize database
+if "db" not in st.session_state:
+    st.session_state["db"] = DatabaseManager()
+
+db = st.session_state["db"]
+
+# Initialize scan state
+if "scan_results" not in st.session_state:
+    st.session_state["scan_results"] = None
+if "analysis" not in st.session_state:
+    st.session_state["analysis"] = None
+if "scan_history" not in st.session_state:
+    st.session_state["scan_history"] = db.list_scans(limit=10)
+
+if st.button("Run Environment Scan", use_container_width=True):
+
+    # Run scanner
+    tool_results = run_full_scan()
+    st.session_state["scan_results"] = tool_results
+
+    # Run diagnostics
+    diagnostics_engine = DiagnosticsEngine(tool_results)
+    diag_results = diagnostics_engine.run_full_analysis()
+    st.session_state["analysis"] = {
+        "findings": diag_results.findings,
+        "healthy": diag_results.healthy,
+        "timestamp": diag_results.timestamp,
+    }
+
+    # Store in database
+    quick_store_scan(
+        scan_name=f"scan_{diag_results.timestamp}",
+        tool_results=tool_results,
+        scan_healthy=diag_results.healthy,
+        description=f"Environment scan performed on {diag_results.timestamp}",
+    )
+
+    # Refresh history
+    st.session_state["scan_history"] = db.list_scans(limit=50)
+
+    # Run analyzer for recommendations
+    analysis_result = analyze_diagnostics(tool_results, diag_results.findings)
+    st.session_state["analysis_result"] = analysis_result
+
+
+if "scan_results" in st.session_state and st.session_state["scan_results"]:
+
+    results = st.session_state["scan_results"]
+
+    st.markdown("#### Tool Detection Results")
+
+    for tool_name, info in results.items():
+        col1, col2, col3 = st.columns([3, 1, 1])
+
+        with col1:
+            if info.healthy:
+                st.success(f"{tool_name}: {info.status}")
+            elif info.path is not None:
+                st.warning(f"{tool_name}: {info.status}")
+            else:
+                st.error(f"{tool_name}: {info.status}")
+
+        with col2:
+            if info.version:
+                st.caption(f"v{info.version}")
+            else:
+                st.caption("version unknown")
+
+        with col3:
+            if info.path:
+                st.caption(f"at: {info.path}")
+            else:
+                st.caption("not found")
+
+    st.divider()
+
+    # Display diagnostic findings
+    if "analysis" in st.session_state and st.session_state["analysis"]:
+        analysis = st.session_state["analysis"]
+        findings = analysis.get("findings", [])
+
+        if findings:
+            st.markdown("#### Diagnostic Findings")
+
+            
+            # Group by severity
+            critical_findings = [
+                f for f in findings if f.severity.value == "critical"
+            ]
+            warning_findings = [
+                f for f in findings if f.severity.value == "warning"
+            ]
+            info_findings = [
+                f for f in findings if f.severity.value == "info"
+            ]
+
+            if critical_findings:
+                st.error(f"Critical Issues ({len(critical_findings)})")
+                for finding in critical_findings:
+                    st.markdown(f"- **{finding.tool}**: {finding.message}")
+                    if finding.suggestion:
+                        st.caption(f"Suggestion: {finding.suggestion}")
+
+            if warning_findings:
+                st.warning(f"Warnings ({len(warning_findings)})")
+                for finding in warning_findings:
+                    st.markdown(f"- **{finding.tool}**: {finding.message}")
+                    if finding.suggestion:
+                        st.caption(f"Suggestion: {finding.suggestion}")
+
+            if info_findings:
+                st.info(f"Info ({len(info_findings)})")
+                for finding in info_findings:
+                    st.markdown(f"- **{finding.tool}**: {finding.message}")
+
+
+            st.divider()
+
+            # Display analyzer recommendations
+            if "analysis_result" in st.session_state and st.session_state["analysis_result"]:
+                ana_result = st.session_state["analysis_result"]
+                if ana_result.problems:
+                    st.markdown("#### Recommendations")
+
+                    # Sort by priority
+                    sorted_recs = sorted(
+                        ana_result.recommendations,
+                        key=lambda r: r.get("priority", 99),
+                    )
+                    for rec in sorted_recs:
+                        st.markdown(f"- {rec.get('text', '')}")
+        else:
+            st.success("All tools are healthy and properly configured!")
+    else:
+        st.info("Run your first environment scan to inspect development tools.")
+
+
+st.divider()
+
+
+# ---------------- SCAN HISTORY ----------------
+
+st.markdown("#### Scan History")
+
+if st.session_state["scan_history"]:
+    for scan in st.session_state["scan_history"][-10:]:  # Show last 10
+        scan_id = scan.get("id", "unknown")
+        scan_name = scan.get("scan_name", "unknown")
+        timestamp = scan.get("timestamp", "unknown")
+        healthy = scan.get("healthy", False)
+
+        col1, col2 = st.columns([4, 1])
+        with col1:
+            st.caption(f"{scan_name} - {timestamp[:16] if timestamp else 'N/A'}")
+        with col2:
+            st.caption("✓" if healthy else "✗")
+else:
+    st.caption("No scans yet. Run a scan to see history.")
+
+
+st.divider()
+
+
+# ---------------- ERROR INPUT ----------------
+
+st.markdown("### Analyze an Error")
+
+st.caption(
+    "Paste an error message or terminal output. "
+    "AI-powered diagnosis will be integrated in a future milestone."
+)
+
+error_input = st.text_area(
+    "Error message",
+    placeholder="Paste your Python, JavaScript, C++, or other development error here...",
+    height=160,
+)
+
+if st.button("Submit Error", use_container_width=True):
+
+    if error_input.strip():
+        st.session_state["submitted_error"] = error_input
+        st.info("Error captured. AI diagnosis engine is coming soon.")
+    else:
+        st.warning("Please enter an error message first.")
+
+
+# ---------------- FOOTER ----------------
+
+st.divider()
+
+st.caption(
+    "DevTriage v0.1.0 | Developer Environment Doctor"
+)
