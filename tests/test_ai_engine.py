@@ -21,6 +21,14 @@ def sample_scan() -> dict[str, ToolInfo]:
     }
 
 
+def scan_with_missing_java() -> dict[str, ToolInfo]:
+    tools = sample_scan()
+    tools["Java"] = ToolInfo("Java", None, None, None, False)
+    tools["GCC"] = ToolInfo("GCC", None, None, None, False)
+    tools["G++"] = ToolInfo("G++", None, None, None, False)
+    return tools
+
+
 class CapturingProvider(DiagnosisProvider):
     def __init__(self, result: DiagnosisResult | Exception | None = None) -> None:
         self.result = result or DiagnosisResult(
@@ -130,6 +138,103 @@ class DiagnosisEngineTests(unittest.TestCase):
         self.assertTrue(request.diagnostic_findings)
         self.assertIn("overall_assessment", request.deterministic_analysis)
         self.assertTrue(all(item.evidence_id for item in request.diagnostic_findings))
+
+    def test_python_nameerror_excludes_unrelated_missing_java_from_all_ai_context(self) -> None:
+        self._assert_unrelated_java_is_filtered(
+            'Traceback (most recent call last):\n  File "main.py", line 4\nNameError: name \'missing\' is not defined',
+            "Python",
+        )
+
+    def test_python_typeerror_traceback_excludes_unrelated_missing_java(self) -> None:
+        self._assert_unrelated_java_is_filtered(
+            'Traceback (most recent call last):\n  File "main.py", line 4\nTypeError: unsupported operand type(s)',
+            "Python",
+        )
+
+    def test_javascript_referenceerror_excludes_unrelated_missing_java(self) -> None:
+        self._assert_unrelated_java_is_filtered(
+            "ReferenceError: value is not defined\n    at Object.<anonymous> (app.js:4:1)",
+            "JavaScript/Node.js",
+        )
+
+    def _assert_unrelated_java_is_filtered(self, error_text: str, expected_language: str) -> None:
+        provider = CapturingProvider()
+        scan = scan_with_missing_java()
+        original_names = list(scan)
+        original_java = scan["Java"]
+        result = DiagnosisEngine(
+            config=AIConfig(gemini_api_key="test-key"), provider=provider
+        ).diagnose(error_text, scan_results=scan)
+
+        self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
+        assert provider.request is not None
+        request = provider.request
+        self.assertEqual(request.environment_context["error_classification"]["language_or_tool"], expected_language)
+        self.assertNotIn("Java", request.environment_context["tools"])
+        self.assertFalse(any(item.source == "diagnostics:Java" for item in request.diagnostic_findings))
+        self.assertNotIn("Java", str(request.deterministic_analysis))
+        self.assertEqual(list(scan), original_names)
+        self.assertIs(scan["Java"], original_java)
+        self.assertEqual(scan["Java"].status, "missing")
+
+    def test_explicit_java_integration_context_preserves_java_finding(self) -> None:
+        cases = (
+            (
+                'Traceback (most recent call last):\n  File "bridge.py", line 4\nPy4JJavaError: JVM exited',
+                [],
+            ),
+            (
+                "ReferenceError: bridge is not defined",
+                [SourceFileContext(filename="bridge.js", language="JavaScript", content="connectToJVM();")],
+            ),
+        )
+        for error_text, source_files in cases:
+            with self.subTest(error_text=error_text):
+                provider = CapturingProvider()
+                result = DiagnosisEngine(
+                    config=AIConfig(gemini_api_key="test-key"), provider=provider
+                ).diagnose(error_text, scan_results=scan_with_missing_java(), source_files=source_files)
+                self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
+                assert provider.request is not None
+                self.assertIn("Java", provider.request.environment_context["tools"])
+                self.assertTrue(any(
+                    item.source == "diagnostics:Java"
+                    for item in provider.request.diagnostic_findings
+                ))
+                self.assertIn("Java", str(provider.request.deterministic_analysis))
+
+    def test_cpp_error_keeps_missing_compiler_toolchain_context(self) -> None:
+        provider = CapturingProvider()
+        result = DiagnosisEngine(
+            config=AIConfig(gemini_api_key="test-key"), provider=provider
+        ).diagnose(
+            "main.cpp:4: error: 'value' was not declared in this scope",
+            scan_results=scan_with_missing_java(),
+        )
+        self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
+        assert provider.request is not None
+        request = provider.request
+        self.assertIn("GCC", request.environment_context["tools"])
+        self.assertIn("G++", request.environment_context["tools"])
+        self.assertTrue(any(item.source == "diagnostics:GCC" for item in request.diagnostic_findings))
+        self.assertTrue(any(item.source == "diagnostics:G++" for item in request.diagnostic_findings))
+        self.assertNotIn("Java", request.environment_context["tools"])
+
+    def test_engine_scans_when_results_are_omitted_and_filters_only_ai_context(self) -> None:
+        provider = CapturingProvider()
+        complete_scan = scan_with_missing_java()
+        scanner = Mock(return_value=complete_scan)
+        result = DiagnosisEngine(
+            config=AIConfig(gemini_api_key="test-key"),
+            provider=provider,
+            scanner=scanner,
+        ).diagnose('Traceback (most recent call last):\n  File "main.py", line 1\nNameError: x')
+
+        self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
+        scanner.assert_called_once_with()
+        self.assertIn("Java", complete_scan)
+        assert provider.request is not None
+        self.assertNotIn("Java", provider.request.environment_context["tools"])
 
     def test_missing_key_and_unavailable_provider_are_structured(self) -> None:
         missing = DiagnosisEngine(config=AIConfig()).diagnose("some failure", scan_results=sample_scan())

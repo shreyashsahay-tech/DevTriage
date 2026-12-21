@@ -19,6 +19,19 @@ from core.scanner import ToolInfo, run_full_scan
 
 
 MAX_ERROR_LENGTH = 20_000
+TOOL_GROUPS = {
+    "Python": {"python"},
+    "JavaScript/Node.js": {"node.js", "npm"},
+    "C++": {"gcc", "g++"},
+    "Java": {"java"},
+}
+CONTEXT_LANGUAGE_PATTERNS = {
+    "Python": re.compile(r"\b(?:python|pip|pyenv|virtualenv|venv|conda)\b", re.IGNORECASE),
+    "JavaScript/Node.js": re.compile(r"\b(?:node(?:\.js)?|npm|npx|javascript|typescript|node-gyp)\b", re.IGNORECASE),
+    "C++": re.compile(r"(?:\bc\+\+(?=\W|$)|\bcxx\b|\bgcc\b|\bg\+\+(?=\W|$)|\bclang(?:\+\+)?\b|\bcmake\b|\blink(?:er|ing)\b)", re.IGNORECASE),
+    "Java": re.compile(r"\b(?:java|jvm|jni|jpype|py4j|pyspark|maven|gradle|android|javac|jar|jdk|jre|classnotfoundexception|noclassdeffounderror)\b|[A-Za-z0-9_](?:JVM|JNI)\b", re.IGNORECASE),
+    "Git": re.compile(r"\b(?:git|repository|repo|submodule|clone|commit)\b", re.IGNORECASE),
+}
 MISSING_GEMINI_KEY_MESSAGE = (
     "Gemini API key is not configured. Add GEMINI_API_KEY to your .env file "
     "to enable AI diagnosis."
@@ -71,9 +84,24 @@ class DiagnosisEngine:
         cleaned_error = error_text.strip()
         classification = classify_error(cleaned_error)
         try:
+            relevant_tool_names = self._relevant_tool_names(
+                classification, cleaned_error, source_files or []
+            )
             tools = scan_results if scan_results is not None else self._scanner()
             diagnostics = DiagnosticsEngine(tools).run_full_analysis()
-            deterministic = analyze_diagnostics(tools, diagnostics.findings).to_dict()
+            if relevant_tool_names is None:
+                ai_tools = tools
+                ai_findings = diagnostics.findings
+            else:
+                ai_tools = {
+                    name: info for name, info in tools.items()
+                    if name.casefold() in relevant_tool_names
+                }
+                ai_findings = [
+                    finding for finding in diagnostics.findings
+                    if finding.tool.casefold() in relevant_tool_names
+                ]
+            deterministic = analyze_diagnostics(ai_tools, ai_findings).to_dict()
             request = DiagnosisRequest(
                 error_text=cleaned_error,
                 environment_context={
@@ -87,7 +115,7 @@ class DiagnosisEngine:
                             "healthy": info.healthy,
                             "status": info.status,
                         }
-                        for name, info in tools.items()
+                        for name, info in ai_tools.items()
                     },
                     "error_classification": classification,
                 },
@@ -97,7 +125,7 @@ class DiagnosisEngine:
                         detail=finding.message,
                         evidence_id=f"finding-{index}",
                     )
-                    for index, finding in enumerate(diagnostics.findings, start=1)
+                    for index, finding in enumerate(ai_findings, start=1)
                 ],
                 deterministic_analysis=deterministic,
                 source_files=source_files or [],
@@ -160,6 +188,52 @@ class DiagnosisEngine:
             return self._failure(DiagnosisStatus.ERROR, "AI diagnosis failed; try again later.", provider=config.provider)
 
     @staticmethod
+    def _relevant_tool_names(
+        classification: dict[str, Any],
+        error_text: str,
+        source_files: list[SourceFileContext],
+    ) -> set[str] | None:
+        """Return AI-relevant scan tool names, or None when language is unknown."""
+        language_groups = {
+            "python": "Python",
+            "javascript/node.js": "JavaScript/Node.js",
+            "javascript": "JavaScript/Node.js",
+            "node.js": "JavaScript/Node.js",
+            "typescript": "JavaScript/Node.js",
+            "c++": "C++",
+            "java": "Java",
+        }
+        selected: set[str] = set()
+        primary = str(classification.get("language_or_tool", "unknown")).casefold()
+        if primary in language_groups:
+            selected.add(language_groups[primary])
+
+        source_language_groups = (
+            (re.compile(r"python", re.IGNORECASE), "Python"),
+            (re.compile(r"javascript|node|typescript", re.IGNORECASE), "JavaScript/Node.js"),
+            (re.compile(r"c\+\+|c/c\+\+|\bc\b", re.IGNORECASE), "C++"),
+            (re.compile(r"\bjava\b|kotlin|scala", re.IGNORECASE), "Java"),
+        )
+        combined_context = error_text + "\n" + "\n".join(
+            f"{source.filename}\n{source.language}\n{source.content}"
+            for source in source_files
+        )
+        for pattern, group in source_language_groups:
+            if any(pattern.search(source.language) for source in source_files):
+                selected.add(group)
+
+        if not selected:
+            return None
+        for group, pattern in CONTEXT_LANGUAGE_PATTERNS.items():
+            if pattern.search(combined_context):
+                selected.add(group)
+
+        relevant_names = {"git"} if "Git" in selected else set()
+        for group in selected:
+            relevant_names.update(name.casefold() for name in TOOL_GROUPS.get(group, set()))
+        return relevant_names
+
+    @staticmethod
     def _failure(
         status: DiagnosisStatus,
         message: str,
@@ -173,9 +247,10 @@ class DiagnosisEngine:
 def classify_error(error_text: str) -> dict[str, Any]:
     """Classify common error signatures with explicit confidence and uncertainty."""
     patterns: tuple[tuple[str, str, str, str, float], ...] = (
-        (r"ReferenceError|TypeError:|SyntaxError:|Cannot find module|ERR_MODULE_NOT_FOUND|npm ERR!", "JavaScript/Node.js", "runtime_or_dependency_error", "medium", 0.75),
+        (r"Traceback \(most recent call last\)|\bFile \"[^\"]+\.py\", line \d+", "Python", "runtime_or_application_error", "medium", 0.8),
+        (r"ReferenceError|TypeError:\s*(?:Cannot read properties|.+ is not a function)|SyntaxError:|Cannot find module|ERR_MODULE_NOT_FOUND|npm ERR!", "JavaScript/Node.js", "runtime_or_dependency_error", "medium", 0.75),
         (r"ModuleNotFoundError|ImportError", "Python", "missing_dependency_or_import", "high", 0.9),
-        (r"Traceback \(most recent call last\)|\b(?:ValueError|TypeError|KeyError|AttributeError|IndexError|RuntimeError)\b", "Python", "runtime_or_application_error", "medium", 0.7),
+        (r"\b(?:NameError|ValueError|TypeError|KeyError|AttributeError|IndexError|RuntimeError)\b", "Python", "runtime_or_application_error", "medium", 0.7),
         (r"fatal error:|undefined reference|error:.*(?:expected|no matching function|was not declared)|std::", "C++", "compile_or_link_error", "medium", 0.75),
     )
     for expression, language, category, severity, confidence in patterns:
