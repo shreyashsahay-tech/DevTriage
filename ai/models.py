@@ -30,6 +30,14 @@ class EvidenceItem(DiagnosisModel):
     evidence_id: str = Field(min_length=1)
 
 
+class SourceFileContext(DiagnosisModel):
+    """Text from a source file supplied as context for a diagnosis."""
+
+    filename: str = Field(min_length=1, max_length=255)
+    language: str = Field(min_length=1, max_length=50)
+    content: str = Field(min_length=1)
+
+
 class RootCause(DiagnosisModel):
     """A proposed cause supported by references to evidence items."""
 
@@ -55,6 +63,7 @@ class DiagnosisRequest(DiagnosisModel):
     environment_context: dict[str, Any] = Field(default_factory=dict)
     diagnostic_findings: list[EvidenceItem] = Field(default_factory=list)
     deterministic_analysis: dict[str, Any] = Field(default_factory=dict)
+    source_files: list[SourceFileContext] = Field(default_factory=list)
 
 
 class DiagnosisResult(DiagnosisModel):

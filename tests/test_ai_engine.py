@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 from ai.config import AIConfig
 from ai.engine import DiagnosisEngine, MAX_ERROR_LENGTH, MISSING_GEMINI_KEY_MESSAGE, classify_error
-from ai.models import DiagnosisRequest, DiagnosisResult, DiagnosisStatus
+from ai.models import DiagnosisRequest, DiagnosisResult, DiagnosisStatus, SourceFileContext
 from ai.providers.base import DiagnosisProvider
 from core.scanner import ToolInfo
 
@@ -46,6 +46,34 @@ class DiagnosisEngineTests(unittest.TestCase):
         self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
         self.assertEqual(result.provider, "gemini")
         self.assertIsNotNone(provider.request)
+        assert provider.request is not None
+        self.assertEqual(provider.request.source_files, [])
+
+    def test_source_files_are_passed_to_provider_unchanged(self) -> None:
+        provider = CapturingProvider()
+        engine = DiagnosisEngine(config=AIConfig(gemini_api_key="test-key"), provider=provider)
+        source_files = [
+            SourceFileContext(filename="main.py", language="Python", content="print('ok')"),
+            SourceFileContext(filename="app.ts", language="TypeScript", content="console.log('ok');"),
+        ]
+
+        result = engine.diagnose("Example error", scan_results=sample_scan(), source_files=source_files)
+
+        self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
+        assert provider.request is not None
+        self.assertEqual(provider.request.source_files, source_files)
+        self.assertIs(provider.request.source_files[0], source_files[0])
+        self.assertIs(provider.request.source_files[1], source_files[1])
+
+    def test_invalid_source_context_follows_existing_safe_validation_path(self) -> None:
+        provider = CapturingProvider()
+        engine = DiagnosisEngine(config=AIConfig(gemini_api_key="test-key"), provider=provider)
+
+        result = engine.diagnose("Example error", scan_results=sample_scan(), source_files=[object()])  # type: ignore[list-item]
+
+        self.assertEqual(result.status, DiagnosisStatus.ERROR)
+        self.assertEqual(result.error_message, "Unable to collect environment diagnostics safely.")
+        self.assertIsNone(provider.request)
 
     def test_empty_and_excessively_long_inputs_do_not_scan_or_call_provider(self) -> None:
         scanned: list[bool] = []

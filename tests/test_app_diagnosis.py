@@ -100,6 +100,61 @@ class AppDiagnosisTests(unittest.TestCase):
         self.assertNotIn("sensitive provider exception", output)
         self.assertIn("could not be completed", output)
 
+    def test_uploader_rotates_after_success_and_preserves_diagnosis(self) -> None:
+        self.app.text_area[0].set_value("Some error")
+        self.app.file_uploader[0].upload("main.py", b"def run(): pass").run()
+        old_key = "diagnosis_source_uploads_0"
+
+        self.app.button[1].click().run()
+
+        self.assertEqual(self.app.session_state["diagnosis_upload_generation"], 1)
+        self.assertNotIn(old_key, self.app.session_state)
+        self.assertEqual(self.app.file_uploader[0].key, "diagnosis_source_uploads_1")
+        self.assertEqual(self.app.file_uploader[0].value, [])
+        self.assertEqual(self.app.session_state["diagnosis_result"], self.result)
+        self.assertIn("A likely missing dependency", "\n".join(item.value for item in self.app.markdown))
+        source_files = self.engine.diagnose.call_args.kwargs["source_files"]
+        self.assertEqual(source_files[0].filename, "main.py")
+
+    def test_uploader_rotates_after_failed_attempt_and_shows_safe_notice(self) -> None:
+        self.engine.diagnose.side_effect = RuntimeError("private exception text")
+        self.app.text_area[0].set_value("Some error")
+        self.app.file_uploader[0].upload("main.py", b"def run(): pass").run()
+
+        self.app.button[1].click().run()
+
+        self.assertEqual(self.app.session_state["diagnosis_upload_generation"], 1)
+        self.assertNotIn("diagnosis_source_uploads_0", self.app.session_state)
+        self.assertEqual(self.app.file_uploader[0].key, "diagnosis_source_uploads_1")
+        self.assertEqual(self.app.file_uploader[0].value, [])
+        self.assertIsNone(self.app.session_state["diagnosis_result"])
+        rendered = "\n".join(str(item.value) for item in self.app.error)
+        self.assertIn("could not be completed", rendered)
+        self.assertNotIn("private exception text", rendered)
+
+    def test_same_source_files_can_be_uploaded_again_after_reset(self) -> None:
+        self.app.text_area[0].set_value("Some error")
+        self.app.file_uploader[0].upload("main.py", b"def run(): pass").run()
+        self.app.button[1].click().run()
+        self.assertEqual(self.engine.diagnose.call_count, 1)
+
+        self.app.file_uploader[0].upload("main.py", b"def run(): pass").run()
+        self.assertEqual(len(self.app.file_uploader[0].value), 1)
+        self.app.button[1].click().run()
+        self.assertEqual(self.engine.diagnose.call_count, 2)
+        self.assertEqual(self.app.file_uploader[0].value, [])
+
+    def test_source_change_invalidates_previous_diagnosis(self) -> None:
+        self.app.text_area[0].set_value("Some error")
+        self.app.file_uploader[0].upload("first.py", b"value = 1").run()
+        self.app.button[1].click().run()
+        self.assertIn("A likely missing dependency", "\n".join(item.value for item in self.app.markdown))
+
+        self.app.file_uploader[0].upload("second.py", b"value = 2").run()
+
+        self.assertIsNone(self.app.session_state["diagnosis_result"])
+        self.assertNotIn("A likely missing dependency", "\n".join(item.value for item in self.app.markdown))
+
     def test_unavailable_result_displays_key_setup_hint(self) -> None:
         self.engine.diagnose.return_value = DiagnosisResult(
             status=DiagnosisStatus.UNAVAILABLE,

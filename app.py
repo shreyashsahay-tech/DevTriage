@@ -1,4 +1,5 @@
 ﻿import platform
+import hashlib
 import sys
 
 import streamlit as st
@@ -11,6 +12,7 @@ from core.analyzer import analyze_diagnostics
 from database.db import DatabaseManager, quick_store_scan
 from ai.engine import DiagnosisEngine
 from ai.models import DiagnosisStatus
+from ai.source_context import LANGUAGES, prepare_source_files
 
 # ---------------- PAGE CONFIGURATION ----------------
 
@@ -163,6 +165,10 @@ if "diagnosis_result" not in st.session_state:
     st.session_state["diagnosis_result"] = None
 if "diagnosis_error_text" not in st.session_state:
     st.session_state["diagnosis_error_text"] = None
+if "diagnosis_error_notice" not in st.session_state:
+    st.session_state["diagnosis_error_notice"] = None
+if "diagnosis_upload_generation" not in st.session_state:
+    st.session_state["diagnosis_upload_generation"] = 0
 
 if st.button("Run Environment Scan", use_container_width=True):
 
@@ -332,8 +338,39 @@ error_input = st.text_area(
     key="diagnosis_error_input",
 )
 
+uploaded_sources = st.file_uploader(
+    "Optional source files",
+    type=[extension.lstrip(".") for extension in LANGUAGES],
+    accept_multiple_files=True,
+    key=f"diagnosis_source_uploads_{st.session_state['diagnosis_upload_generation']}",
+    help="Up to 5 UTF-8 text source files, with 50 KB per file and 100 KB total.",
+)
+source_files, source_feedback = prepare_source_files(uploaded_sources)
+for message in source_feedback:
+    if message.startswith("Accepted "):
+        st.success(message)
+    else:
+        st.warning(message)
+if source_files:
+    st.caption("Accepted source code is sent to the configured AI provider when you click Diagnose Error.")
+
+# Keep only a fingerprint in session state; source text stays in this rerun's memory.
+source_digest = hashlib.sha256()
+for source_file in source_files:
+    source_digest.update(source_file.filename.encode("utf-8"))
+    source_digest.update(b"\0")
+    source_digest.update(source_file.language.encode("utf-8"))
+    source_digest.update(b"\0")
+    source_digest.update(source_file.content.encode("utf-8"))
+source_signature = source_digest.hexdigest()
+if st.session_state.get("diagnosis_source_signature") != source_signature:
+    st.session_state["diagnosis_result"] = None
+    st.session_state["diagnosis_error_notice"] = None
+    st.session_state["diagnosis_source_signature"] = source_signature
+
 if st.session_state["diagnosis_error_text"] != error_input:
     st.session_state["diagnosis_result"] = None
+    st.session_state["diagnosis_error_notice"] = None
     st.session_state["diagnosis_error_text"] = error_input
 
 if st.button("Diagnose Error", use_container_width=True):
@@ -343,16 +380,33 @@ if st.button("Diagnose Error", use_container_width=True):
         try:
             scan_results = st.session_state.get("scan_results")
             engine = DiagnosisEngine()
-            if scan_results:
+            if scan_results and source_files:
+                diagnosis = engine.diagnose(
+                    error_input, scan_results=scan_results, source_files=source_files
+                )
+            elif source_files:
+                diagnosis = engine.diagnose(error_input, source_files=source_files)
+            elif scan_results:
                 diagnosis = engine.diagnose(error_input, scan_results=scan_results)
             else:
                 diagnosis = engine.diagnose(error_input)
             st.session_state["diagnosis_result"] = diagnosis
+            st.session_state["diagnosis_error_notice"] = None
             st.session_state["diagnosis_error_text"] = error_input
         except Exception:
             # Keep provider or environment exception details out of the UI.
             st.session_state["diagnosis_result"] = None
-            st.error("Diagnosis could not be completed. Please try again later.")
+            st.session_state["diagnosis_error_notice"] = (
+                "Diagnosis could not be completed. Please try again later."
+            )
+        finally:
+            # Rotate the widget key so Streamlit drops its previous UploadedFile state.
+            st.session_state["diagnosis_upload_generation"] += 1
+            st.session_state["diagnosis_source_signature"] = hashlib.sha256().hexdigest()
+            st.rerun()
+
+if st.session_state.get("diagnosis_error_notice"):
+    st.error(st.session_state["diagnosis_error_notice"])
 
 diagnosis = st.session_state.get("diagnosis_result")
 if diagnosis is not None:

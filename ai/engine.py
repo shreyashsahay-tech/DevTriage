@@ -10,7 +10,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from ai.config import AIConfig
-from ai.models import DiagnosisRequest, DiagnosisResult, DiagnosisStatus, EvidenceItem
+from ai.models import DiagnosisRequest, DiagnosisResult, DiagnosisStatus, EvidenceItem, SourceFileContext
 from ai.providers.base import DiagnosisProvider
 from ai.providers.gemini import GeminiDiagnosisProvider
 from core.analyzer import analyze_diagnostics
@@ -57,6 +57,7 @@ class DiagnosisEngine:
         error_text: str,
         *,
         scan_results: dict[str, ToolInfo] | None = None,
+        source_files: list[SourceFileContext] | None = None,
     ) -> DiagnosisResult:
         """Diagnose an error using supplied or freshly collected scan results."""
         if not isinstance(error_text, str) or not error_text.strip():
@@ -99,6 +100,7 @@ class DiagnosisEngine:
                     for index, finding in enumerate(diagnostics.findings, start=1)
                 ],
                 deterministic_analysis=deterministic,
+                source_files=source_files or [],
             )
         except Exception:
             return self._failure(DiagnosisStatus.ERROR, "Unable to collect environment diagnostics safely.")
