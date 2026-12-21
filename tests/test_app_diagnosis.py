@@ -1,0 +1,118 @@
+"""Streamlit dashboard diagnosis tests using a mocked diagnosis engine."""
+
+from __future__ import annotations
+
+import unittest
+from itertools import chain
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from streamlit.testing.v1 import AppTest
+
+from ai.models import DiagnosisResult, DiagnosisStatus, EvidenceItem, Recommendation, RootCause
+
+
+class AppDiagnosisTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.database = Mock()
+        self.database.list_scans.return_value = []
+        self.engine_type = Mock()
+        self.engine = self.engine_type.return_value
+        self.result = DiagnosisResult(
+            status=DiagnosisStatus.SUCCESS,
+            summary="A likely missing dependency.",
+            confidence=0.85,
+            root_causes=[RootCause(
+                title="Dependency unavailable",
+                explanation="The traceback reports an import failure.",
+                confidence=0.8,
+                evidence_refs=["finding-1"],
+            )],
+            evidence=[EvidenceItem(source="Python", detail="Import failed", evidence_id="finding-1")],
+            recommendations=[
+                Recommendation(text="Review the environment", priority=2, commands=["python -m pip show demo"], verification_steps=["Retry the import"]),
+                Recommendation(text="Confirm the package is installed", priority=1),
+            ],
+            limitations=["Project dependency files were not provided."],
+        )
+        self.engine.diagnose.return_value = self.result
+        self.patches = [
+            patch("database.db.DatabaseManager", return_value=self.database),
+            patch("database.db.quick_store_scan", return_value=1),
+            patch("ai.engine.DiagnosisEngine", self.engine_type),
+        ]
+        for active in self.patches:
+            active.start()
+        self.addCleanup(self._stop_patches)
+        app_path = Path(__file__).resolve().parent.parent / "app.py"
+        self.app = AppTest.from_file(app_path, default_timeout=10).run()
+
+    def _stop_patches(self) -> None:
+        for active in reversed(self.patches):
+            active.stop()
+
+    def test_engine_runs_only_after_diagnose_click_and_result_renders(self) -> None:
+        self.assertEqual(self.engine.diagnose.call_count, 0)
+        self.app.text_area[0].set_value("ModuleNotFoundError: demo")
+        self.app.run()
+        self.assertEqual(self.engine.diagnose.call_count, 0)
+
+        self.app.button[1].click().run()
+        self.engine.diagnose.assert_called_once_with("ModuleNotFoundError: demo")
+        rendered = "\n".join(str(item.value) for item in chain(
+            self.app.markdown, self.app.caption
+        ))
+        self.assertIn("Diagnosis Overview", rendered)
+        self.assertIn("Dependency unavailable", rendered)
+        self.assertIn("Import failed", rendered)
+        self.assertIn("finding-1", rendered)
+        self.assertIn("Priority 1", rendered)
+        self.assertIn("Confirm the package is installed", rendered)
+        self.assertIn("Priority 2", rendered)
+        self.assertIn("python -m pip show demo", "\n".join(item.value for item in self.app.code))
+        self.assertIn("Project dependency files were not provided", rendered)
+
+    def test_result_persists_on_rerun_and_input_change_clears_it(self) -> None:
+        self.app.text_area[0].set_value("TypeError: demo")
+        self.app.button[1].click().run()
+        calls_after_diagnose = self.engine.diagnose.call_count
+        self.app.run()
+        self.assertEqual(self.engine.diagnose.call_count, calls_after_diagnose)
+        self.assertIn("A likely missing dependency", "\n".join(item.value for item in self.app.markdown))
+
+        self.app.text_area[0].set_value("New traceback")
+        self.app.run()
+        self.assertNotIn("A likely missing dependency", "\n".join(item.value for item in self.app.markdown))
+
+    def test_new_scan_clears_diagnosis_and_reuses_no_stale_result(self) -> None:
+        self.app.text_area[0].set_value("Some error")
+        self.app.button[1].click().run()
+        self.assertIn("A likely missing dependency", "\n".join(item.value for item in self.app.markdown))
+        self.app.button[0].click().run()
+        self.assertNotIn("A likely missing dependency", "\n".join(item.value for item in self.app.markdown))
+
+    def test_failed_engine_call_does_not_crash_dashboard(self) -> None:
+        self.engine.diagnose.side_effect = RuntimeError("sensitive provider exception")
+        self.app.text_area[0].set_value("Some error")
+        self.app.button[1].click().run()
+        self.assertFalse(self.app.exception)
+        output = "\n".join(str(item.value) for item in chain(self.app.markdown, self.app.error))
+        self.assertNotIn("sensitive provider exception", output)
+        self.assertIn("could not be completed", output)
+
+    def test_unavailable_result_displays_key_setup_hint(self) -> None:
+        self.engine.diagnose.return_value = DiagnosisResult(
+            status=DiagnosisStatus.UNAVAILABLE,
+            summary="Gemini API key is not configured. Add GEMINI_API_KEY to your .env file to enable AI diagnosis.",
+            error_message="Gemini API key is not configured. Add GEMINI_API_KEY to your .env file to enable AI diagnosis.",
+        )
+        self.app.text_area[0].set_value("Some error")
+        self.app.button[1].click().run()
+        rendered = "\n".join(str(item.value) for item in chain(self.app.markdown, self.app.caption, self.app.warning))
+        self.assertIn("GEMINI_API_KEY", rendered)
+        self.assertIn("Add GEMINI_API_KEY to your .env file", rendered)
+
+
+if __name__ == "__main__":
+    unittest.main()
+

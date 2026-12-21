@@ -70,10 +70,25 @@ class GeminiProviderTests(unittest.TestCase):
         self.assertEqual(sent["environment_context"], {"os": "Windows"})
         self.assertEqual(sent["deterministic_analysis"], {"assessment": "issues"})
         self.assertEqual(args["config"]["response_mime_type"], "application/json")
+        schema = args["config"]["response_schema"]
+        self.assertIsInstance(schema, dict)
+        self.assertEqual(schema["type"], "object")
+        self.assertIn("status", schema["properties"])
+        self.assertNotIn("additionalProperties", schema)
         self.assertIn("never execute commands", args["config"]["system_instruction"])
 
     def test_missing_key_is_unavailable(self) -> None:
         config = AIConfig()
+        result = GeminiDiagnosisProvider(config, self.client).diagnose(self.request)
+        self.assertEqual(result.status, DiagnosisStatus.UNAVAILABLE)
+        self.assertEqual(
+            result.error_message,
+            "Gemini API key is not configured. Add GEMINI_API_KEY to your .env file to enable AI diagnosis.",
+        )
+        self.client.models.generate_content.assert_not_called()
+
+    def test_blank_key_is_unavailable_without_client_call(self) -> None:
+        config = AIConfig(gemini_api_key="   ")
         result = GeminiDiagnosisProvider(config, self.client).diagnose(self.request)
         self.assertEqual(result.status, DiagnosisStatus.UNAVAILABLE)
         self.client.models.generate_content.assert_not_called()
@@ -112,6 +127,70 @@ class GeminiProviderTests(unittest.TestCase):
         self.assertNotIn(secret, repr(result))
         self.assertNotIn(secret, result.model_dump_json())
 
+    def test_unexpected_failure_logs_type_safe_message_and_numeric_code_only(self) -> None:
+        secret = "never-log-this-api-key"
+
+        class UnexpectedProviderError(Exception):
+            code = 999  # Out of HTTP range; must not be logged as a code.
+
+        exc = UnexpectedProviderError(
+            f"{secret} Authorization: Bearer {secret}; GEMINI_API_KEY={secret}"
+        )
+        self.client.models.generate_content.side_effect = exc
+        with patch.dict(sys.modules, self.modules):
+            with self.assertLogs("ai.providers.gemini", level="WARNING") as captured:
+                result = GeminiDiagnosisProvider(self.config, self.client).diagnose(self.request)
+
+        self.assertEqual(result.error_message, "Gemini diagnosis failed.")
+        output = "\n".join(captured.output)
+        self.assertIn("UnexpectedProviderError", output)
+        self.assertIn("Gemini diagnosis failed.", output)
+        self.assertIn("code=unavailable", output)
+        self.assertNotIn(secret, output)
+        self.assertNotIn("Authorization", output)
+        self.assertNotIn("GEMINI_API_KEY", output)
+
+    def test_known_sdk_status_code_is_logged_without_exception_details(self) -> None:
+        exc = genai_errors.ClientError(429, {"message": "Quota reached; GEMINI_API_KEY=do-not-log-this"})
+        self.client.models.generate_content.side_effect = exc
+        with patch.dict(sys.modules, self.modules):
+            with self.assertLogs("ai.providers.gemini", level="WARNING") as captured:
+                result = GeminiDiagnosisProvider(self.config, self.client).diagnose(self.request)
+        output = "\n".join(captured.output)
+        self.assertEqual(result.status, DiagnosisStatus.UNAVAILABLE)
+        self.assertIn("code=429", output)
+        self.assertIn("Gemini rate limit reached; try again later.", output)
+        self.assertNotIn("do-not-log-this", output)
+
+    def test_invalid_argument_logs_sanitized_google_message_and_status(self) -> None:
+        private_error_text = self.request.error_text
+        response_message = (
+            "Invalid schema: unsupported property. "
+            f"Input={private_error_text}; Authorization: Bearer top-secret-token; "
+            "see https://example.invalid/request?key=query-secret"
+        )
+        exc = genai_errors.ClientError(400, {
+            "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": response_message,
+            }
+        })
+        self.client.models.generate_content.side_effect = exc
+        with patch.dict(sys.modules, self.modules):
+            with self.assertLogs("ai.providers.gemini", level="WARNING") as captured:
+                result = GeminiDiagnosisProvider(self.config, self.client).diagnose(self.request)
+        output = "\n".join(captured.output)
+        self.assertEqual(result.error_message, "Gemini diagnosis failed.")
+        self.assertIn("code=400", output)
+        self.assertIn("api_status=INVALID_ARGUMENT", output)
+        self.assertIn("Invalid schema: unsupported property", output)
+        self.assertNotIn(private_error_text, output)
+        self.assertNotIn("top-secret-token", output)
+        self.assertNotIn("example.invalid", output)
+        self.assertNotIn("query-secret", output)
+        self.assertNotIn("Authorization:", output)
+
     def test_installed_sdk_312_types_accept_adapter_configuration(self) -> None:
         self.assertEqual(version("google-genai"), "3.12.0")
         timeout_options = genai_types.HttpOptions(timeout=12000)
@@ -119,10 +198,44 @@ class GeminiProviderTests(unittest.TestCase):
         config = genai_types.GenerateContentConfig(
             system_instruction="test instructions",
             response_mime_type="application/json",
-            response_schema=DiagnosisResult,
+            response_schema=GeminiDiagnosisProvider._gemini_response_schema(),
         )
         self.assertEqual(config.response_mime_type, "application/json")
         self.assertIsNotNone(config.response_schema)
+
+    def test_schema_cleanup_removes_additional_properties_recursively(self) -> None:
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "causes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additional_properties": False,
+                        "properties": {"title": {"type": "string"}},
+                    },
+                },
+            },
+        }
+        cleaned = GeminiDiagnosisProvider._clean_schema_node(schema)
+        self.assertNotIn("additionalProperties", cleaned)
+        item_schema = cleaned["properties"]["causes"]["items"]
+        self.assertNotIn("additional_properties", item_schema)
+        self.assertEqual(item_schema["properties"]["title"]["type"], "string")
+
+    def test_generated_schema_keeps_required_nested_structure(self) -> None:
+        schema = GeminiDiagnosisProvider._gemini_response_schema()
+        self.assertEqual(schema["type"], "object")
+        self.assertIn("status", schema["required"])
+        self.assertEqual(schema["properties"]["status"]["$ref"], "#/$defs/DiagnosisStatus")
+        self.assertEqual(schema["properties"]["root_causes"]["type"], "array")
+        cause = schema["$defs"]["RootCause"]
+        self.assertEqual(cause["properties"]["confidence"]["type"], "number")
+        self.assertIn("evidence_refs", cause["properties"])
+        self.assertEqual(schema["$defs"]["DiagnosisStatus"]["enum"], ["success", "unavailable", "error"])
+        self.assertEqual(schema["properties"]["provider"]["anyOf"][1]["type"], "null")
+        self.assertNotIn("additionalProperties", json.dumps(schema))
 
     def test_installed_sdk_error_codes_are_classified_without_details(self) -> None:
         cases = (

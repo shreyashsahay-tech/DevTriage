@@ -19,6 +19,21 @@ from core.scanner import ToolInfo, run_full_scan
 
 
 MAX_ERROR_LENGTH = 20_000
+MISSING_GEMINI_KEY_MESSAGE = (
+    "Gemini API key is not configured. Add GEMINI_API_KEY to your .env file "
+    "to enable AI diagnosis."
+)
+SAFE_PROVIDER_MESSAGES = {
+    MISSING_GEMINI_KEY_MESSAGE,
+    "Gemini authentication failed; check the configured API key.",
+    "Gemini rate limit reached; try again later.",
+    "Gemini request timed out.",
+    "Gemini network request failed.",
+    "Gemini returned a malformed or incomplete diagnosis.",
+    "Gemini returned an empty or blocked response.",
+    "Gemini response did not contain a successful diagnosis.",
+    "Gemini diagnosis failed.",
+}
 
 
 class DiagnosisEngine:
@@ -101,7 +116,7 @@ class DiagnosisEngine:
         if self._provider is None and not config.is_configured:
             return self._failure(
                 DiagnosisStatus.UNAVAILABLE,
-                f"AI provider '{config.provider}' is not configured; check its local configuration.",
+                MISSING_GEMINI_KEY_MESSAGE if config.provider == "gemini" else f"AI provider '{config.provider}' is not configured; check its local configuration.",
                 provider=config.provider,
             )
 
@@ -129,10 +144,14 @@ class DiagnosisEngine:
                 return self._failure(DiagnosisStatus.ERROR, "AI provider returned an invalid diagnosis.", provider=config.provider)
             if validated.status == DiagnosisStatus.SUCCESS:
                 return validated.model_copy(update={"provider": validated.provider or config.provider})
-            # Provider error_message is provider controlled; replace it to avoid sensitive details.
+            # Preserve only messages emitted by the provider's sanitized error contract.
+            safe_message = validated.error_message
+            if safe_message not in SAFE_PROVIDER_MESSAGES:
+                safe_message = validated.summary if validated.summary in SAFE_PROVIDER_MESSAGES else None
+            safe_message = safe_message or "AI provider could not complete the diagnosis."
             return self._failure(
                 validated.status,
-                "AI provider could not complete the diagnosis.",
+                safe_message,
                 provider=config.provider,
             )
         except Exception:

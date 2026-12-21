@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 from typing import Any
 
 from pydantic import ValidationError
@@ -10,6 +12,8 @@ from pydantic import ValidationError
 from ai.config import AIConfig
 from ai.models import DiagnosisRequest, DiagnosisResult, DiagnosisStatus
 from ai.providers.base import DiagnosisProvider
+
+logger = logging.getLogger(__name__)
 
 
 SYSTEM_INSTRUCTION = """You are a careful developer-environment diagnosis assistant.
@@ -31,7 +35,11 @@ class GeminiDiagnosisProvider(DiagnosisProvider):
     def diagnose(self, request: DiagnosisRequest) -> DiagnosisResult:
         """Return validated diagnosis data or a safe structured failure result."""
         if not self.config.is_configured or self.config.gemini_api_key is None:
-            return self._failure(DiagnosisStatus.UNAVAILABLE, "Gemini API key is not configured.")
+            return self._failure(
+                DiagnosisStatus.UNAVAILABLE,
+                "Gemini API key is not configured. Add GEMINI_API_KEY to your .env file "
+                "to enable AI diagnosis.",
+            )
 
         try:
             from google.genai import types
@@ -43,7 +51,7 @@ class GeminiDiagnosisProvider(DiagnosisProvider):
                 config=types.GenerateContentConfig(
                     system_instruction=SYSTEM_INSTRUCTION,
                     response_mime_type="application/json",
-                    response_schema=DiagnosisResult,
+                    response_schema=self._gemini_response_schema(),
                 ),
             )
             response_text = getattr(response, "text", None)
@@ -62,7 +70,20 @@ class GeminiDiagnosisProvider(DiagnosisProvider):
                 return self._failure(DiagnosisStatus.ERROR, "Gemini response did not contain a successful diagnosis.")
             return result.model_copy(update={"provider": "gemini", "error_message": None})
         except Exception as exc:  # SDK exception classes vary across supported versions.
-            return self._classify_error(exc)
+            result = self._classify_error(exc)
+            exception_type = re.sub(r"[^A-Za-z0-9_.]", "", type(exc).__name__)[:80] or "Exception"
+            code = self._safe_error_code(exc)
+            api_status = self._safe_api_status(exc)
+            api_message = self._safe_api_message(exc, request)
+            logger.warning(
+                "Gemini provider failure type=%s code=%s api_status=%s message=%s api_message=%s",
+                exception_type,
+                code if code is not None else "unavailable",
+                api_status or "unavailable",
+                result.error_message or "Gemini diagnosis failed.",
+                api_message or "unavailable",
+            )
+            return result
 
     def _create_client(self, types: Any) -> Any:
         """Create an SDK client without retaining or displaying the credential."""
@@ -72,6 +93,24 @@ class GeminiDiagnosisProvider(DiagnosisProvider):
             api_key=self.config.gemini_api_key.get_secret_value(),
             http_options=types.HttpOptions(timeout=int(self.config.timeout_seconds * 1000)),
         )
+
+    @staticmethod
+    def _clean_schema_node(value: Any) -> Any:
+        """Remove additional-properties keywords throughout a JSON schema tree."""
+        if isinstance(value, dict):
+            return {
+                key: GeminiDiagnosisProvider._clean_schema_node(nested)
+                for key, nested in value.items()
+                if key.replace("_", "").lower() != "additionalproperties"
+            }
+        if isinstance(value, list):
+            return [GeminiDiagnosisProvider._clean_schema_node(item) for item in value]
+        return value
+
+    @classmethod
+    def _gemini_response_schema(cls) -> dict[str, Any]:
+        """Build a Gemini-compatible schema from the validated response model."""
+        return cls._clean_schema_node(DiagnosisResult.model_json_schema())
 
     @staticmethod
     def _classify_error(exc: Exception) -> DiagnosisResult:
@@ -98,4 +137,62 @@ class GeminiDiagnosisProvider(DiagnosisProvider):
     def _failure(status: DiagnosisStatus, message: str) -> DiagnosisResult:
         """Build a consistent failure result without provider exception details."""
         return DiagnosisResult(status=status, summary=message, provider="gemini", error_message=message)
+
+    @staticmethod
+    def _safe_error_code(exc: Exception) -> int | None:
+        """Return only a numeric HTTP status code, never arbitrary exception data."""
+        for candidate in (
+            getattr(exc, "status_code", None),
+            getattr(exc, "code", None),
+            getattr(getattr(exc, "response", None), "status_code", None),
+        ):
+            if isinstance(candidate, int) and not isinstance(candidate, bool) and 100 <= candidate <= 599:
+                return candidate
+        return None
+
+    @staticmethod
+    def _safe_api_status(exc: Exception) -> str | None:
+        """Return only a conventional symbolic API status identifier."""
+        status = getattr(exc, "status", None)
+        if isinstance(status, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,39}", status):
+            return status
+        return None
+
+    def _safe_api_message(self, exc: Exception, request: DiagnosisRequest) -> str | None:
+        """Extract an API message while removing credentials and request data."""
+        message = getattr(exc, "message", None)
+        if not isinstance(message, str) or not message.strip():
+            return None
+
+        sanitized = message
+        secret = self.config.gemini_api_key
+        if secret is not None:
+            secret_value = secret.get_secret_value()
+            if secret_value:
+                sanitized = sanitized.replace(secret_value, "[redacted]")
+
+        # An API error can echo request text. Redact all supplied string values
+        # before logging the provider's explanation.
+        def redact_request_values(value: Any) -> None:
+            nonlocal sanitized
+            if isinstance(value, str) and len(value) >= 4:
+                sanitized = sanitized.replace(value, "[request data redacted]")
+            elif isinstance(value, dict):
+                for nested in value.values():
+                    redact_request_values(nested)
+            elif isinstance(value, list):
+                for nested in value:
+                    redact_request_values(nested)
+
+        redact_request_values(request.model_dump(mode="json"))
+        patterns = (
+            (r"(?i)\bBearer\s+\S+", "Bearer [redacted]"),
+            (r"(?i)\b(?:AIza[0-9A-Za-z_-]{20,})", "[credential redacted]"),
+            (r"(?i)\b(?:authorization|proxy-authorization|x-goog-api-key|[A-Z0-9_]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret))\b\s*[:=]\s*[^\s,;]+", "[sensitive field redacted]"),
+            (r"https?://[^\s\])}>,;]+", "[URL redacted]"),
+        )
+        for pattern, replacement in patterns:
+            sanitized = re.sub(pattern, replacement, sanitized)
+        sanitized = re.sub(r"[\r\n\t]+", " ", sanitized).strip()
+        return sanitized[:500] or None
 

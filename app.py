@@ -9,6 +9,8 @@ from core.scanner import run_full_scan
 from core.diagnostics import DiagnosticsEngine, Severity
 from core.analyzer import analyze_diagnostics
 from database.db import DatabaseManager, quick_store_scan
+from ai.engine import DiagnosisEngine
+from ai.models import DiagnosisStatus
 
 # ---------------- PAGE CONFIGURATION ----------------
 
@@ -157,8 +159,15 @@ if "analysis" not in st.session_state:
     st.session_state["analysis"] = None
 if "scan_history" not in st.session_state:
     st.session_state["scan_history"] = db.list_scans(limit=10)
+if "diagnosis_result" not in st.session_state:
+    st.session_state["diagnosis_result"] = None
+if "diagnosis_error_text" not in st.session_state:
+    st.session_state["diagnosis_error_text"] = None
 
 if st.button("Run Environment Scan", use_container_width=True):
+
+    # A fresh environment snapshot invalidates a diagnosis based on older context.
+    st.session_state["diagnosis_result"] = None
 
     # Run scanner
     tool_results = run_full_scan()
@@ -312,23 +321,82 @@ st.divider()
 st.markdown("### Analyze an Error")
 
 st.caption(
-    "Paste an error message or terminal output. "
-    "AI-powered diagnosis will be integrated in a future milestone."
+    "Paste a Python traceback, JavaScript or Node.js error, C++ compiler output, "
+    "or another development error for an evidence-based diagnosis."
 )
 
 error_input = st.text_area(
     "Error message",
-    placeholder="Paste your Python, JavaScript, C++, or other development error here...",
-    height=160,
+    placeholder="Paste the complete multiline error or traceback here...",
+    height=200,
+    key="diagnosis_error_input",
 )
 
-if st.button("Submit Error", use_container_width=True):
+if st.session_state["diagnosis_error_text"] != error_input:
+    st.session_state["diagnosis_result"] = None
+    st.session_state["diagnosis_error_text"] = error_input
 
-    if error_input.strip():
-        st.session_state["submitted_error"] = error_input
-        st.info("Error captured. AI diagnosis engine is coming soon.")
+if st.button("Diagnose Error", use_container_width=True):
+    if not error_input.strip():
+        st.warning("Please paste an error message before requesting a diagnosis.")
     else:
-        st.warning("Please enter an error message first.")
+        try:
+            scan_results = st.session_state.get("scan_results")
+            engine = DiagnosisEngine()
+            if scan_results:
+                diagnosis = engine.diagnose(error_input, scan_results=scan_results)
+            else:
+                diagnosis = engine.diagnose(error_input)
+            st.session_state["diagnosis_result"] = diagnosis
+            st.session_state["diagnosis_error_text"] = error_input
+        except Exception:
+            # Keep provider or environment exception details out of the UI.
+            st.session_state["diagnosis_result"] = None
+            st.error("Diagnosis could not be completed. Please try again later.")
+
+diagnosis = st.session_state.get("diagnosis_result")
+if diagnosis is not None:
+    status = getattr(diagnosis.status, "value", diagnosis.status)
+    st.markdown("#### Diagnosis Overview")
+    st.markdown(f"**Status:** {status}")
+    if diagnosis.summary:
+        st.markdown(f"**Summary:** {diagnosis.summary}")
+    st.markdown(f"**Confidence:** {diagnosis.confidence:.0%}")
+
+    if status != DiagnosisStatus.SUCCESS.value and diagnosis.error_message:
+        st.warning(diagnosis.error_message)
+        if "not configured" in diagnosis.error_message.lower():
+            st.caption("Configure the Gemini API key in GEMINI_API_KEY to enable AI diagnosis.")
+
+    if diagnosis.root_causes:
+        st.markdown("#### Likely Root Causes")
+        for cause in diagnosis.root_causes:
+            st.markdown(f"**{cause.title}**")
+            if cause.explanation:
+                st.write(cause.explanation)
+            st.caption(f"Confidence: {cause.confidence:.0%}")
+            if cause.evidence_refs:
+                st.caption("Evidence references: " + ", ".join(cause.evidence_refs))
+
+    if diagnosis.evidence:
+        st.markdown("#### Evidence")
+        for evidence in diagnosis.evidence:
+            st.markdown(f"**{evidence.source}** — {evidence.detail}")
+            st.caption(f"Evidence ID: {evidence.evidence_id}")
+
+    if diagnosis.recommendations:
+        st.markdown("#### Recommended Fixes")
+        for recommendation in sorted(diagnosis.recommendations, key=lambda item: item.priority):
+            st.markdown(f"**Priority {recommendation.priority}:** {recommendation.text}")
+            for command in recommendation.commands:
+                st.code(command, language="text")
+            for step in recommendation.verification_steps:
+                st.markdown(f"- Verify: {step}")
+
+    if diagnosis.limitations:
+        st.markdown("#### Limitations")
+        for limitation in diagnosis.limitations:
+            st.markdown(f"- {limitation}")
 
 
 # ---------------- FOOTER ----------------

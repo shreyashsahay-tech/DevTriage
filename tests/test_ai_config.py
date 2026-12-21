@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -22,6 +23,7 @@ class AIConfigTests(unittest.TestCase):
     def test_missing_api_key_is_not_configured(self) -> None:
         config = self.load_config()
         self.assertEqual(config.provider, "gemini")
+        self.assertEqual(config.gemini_model, "gemini-3.5-flash-lite")
         self.assertFalse(config.is_configured)
         self.assertFalse(config.status()["configured"])
 
@@ -36,6 +38,10 @@ class AIConfigTests(unittest.TestCase):
         self.assertTrue(config.is_configured)
         self.assertEqual(config.gemini_model, "gemini-test-model")
         self.assertEqual(config.timeout_seconds, 45.0)
+
+    def test_custom_model_environment_override_is_preserved(self) -> None:
+        config = self.load_config(GEMINI_MODEL="gemini-custom-model")
+        self.assertEqual(config.gemini_model, "gemini-custom-model")
 
     def test_invalid_timeout_is_rejected(self) -> None:
         for timeout in ("0", "-1", "301", "not-a-number"):
@@ -53,6 +59,11 @@ class AIConfigTests(unittest.TestCase):
         self.assertNotIn(secret, str(config))
         self.assertNotIn(secret, repr(config.status()))
         self.assertNotIn(secret, str(config.model_dump()))
+
+    def test_default_dotenv_path_is_project_root(self) -> None:
+        with patch.dict(os.environ, {}, clear=True), patch("ai.config.load_dotenv") as loader:
+            AIConfig.from_env()
+        self.assertEqual(loader.call_args.kwargs["dotenv_path"], Path(__file__).resolve().parents[1] / ".env")
 
 
 if __name__ == "__main__":

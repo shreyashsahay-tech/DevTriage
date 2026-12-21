@@ -20,7 +20,7 @@ class AIConfig(BaseModel):
 
     provider: SupportedProvider = "gemini"
     gemini_api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
-    gemini_model: str = Field(default="gemini-2.5-flash", min_length=1)
+    gemini_model: str = Field(default="gemini-3.5-flash-lite", min_length=1)
     timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
 
     @field_validator("provider", mode="before")
@@ -45,12 +45,13 @@ class AIConfig(BaseModel):
 
     @classmethod
     def from_env(cls, *, dotenv_path: str | Path | None = None) -> "AIConfig":
-        """Load optional dotenv values, then validate process environment values."""
-        load_dotenv(dotenv_path=dotenv_path, override=False)
+        """Load the project dotenv file, then validate process environment values."""
+        project_dotenv = Path(__file__).resolve().parents[1] / ".env"
+        load_dotenv(dotenv_path=dotenv_path or project_dotenv, override=False)
         return cls(
             provider=os.getenv("AI_PROVIDER", "gemini"),
             gemini_api_key=os.getenv("GEMINI_API_KEY"),
-            gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+            gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
             timeout_seconds=os.getenv("AI_TIMEOUT_SECONDS", "30"),
         )
 

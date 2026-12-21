@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import unittest
 from typing import Any
+from unittest.mock import Mock
 
 from ai.config import AIConfig
-from ai.engine import DiagnosisEngine, MAX_ERROR_LENGTH, classify_error
+from ai.engine import DiagnosisEngine, MAX_ERROR_LENGTH, MISSING_GEMINI_KEY_MESSAGE, classify_error
 from ai.models import DiagnosisRequest, DiagnosisResult, DiagnosisStatus
 from ai.providers.base import DiagnosisProvider
 from core.scanner import ToolInfo
@@ -74,6 +75,21 @@ class DiagnosisEngineTests(unittest.TestCase):
                 self.assertEqual(classification["category"], category)
                 self.assertIn("confidence", classification)
 
+    def test_requested_language_examples_classify_without_any_api_key(self) -> None:
+        examples = (
+            ("Traceback (most recent call last):\\n  File \\\"main.py\\\", line 5\\nNameError: name 'name' is not defined", "Python", "runtime_or_application_error"),
+            ("ReferenceError: userName is not defined\\n    at Object.<anonymous> (D:\\\\Projects\\\\app.js:4:13)", "JavaScript/Node.js", "runtime_or_dependency_error"),
+            ("main.cpp:5:5: error: 'cout' was not declared in this scope", "C++", "compile_or_link_error"),
+        )
+        self.assertFalse(AIConfig().is_configured)
+        for text, language, category in examples:
+            with self.subTest(language=language):
+                result = classify_error(text)
+                self.assertEqual(result["language_or_tool"], language)
+                self.assertEqual(result["category"], category)
+                self.assertGreater(result["confidence"], 0)
+                self.assertIn("confirm against supplied context", result["classification_note"])
+
     def test_context_and_request_use_existing_model_schema(self) -> None:
         provider = CapturingProvider()
         engine = DiagnosisEngine(config=AIConfig(gemini_api_key="test-key"), provider=provider)
@@ -90,12 +106,23 @@ class DiagnosisEngineTests(unittest.TestCase):
     def test_missing_key_and_unavailable_provider_are_structured(self) -> None:
         missing = DiagnosisEngine(config=AIConfig()).diagnose("some failure", scan_results=sample_scan())
         self.assertEqual(missing.status, DiagnosisStatus.UNAVAILABLE)
-        self.assertIn("not configured", missing.error_message or "")
+        self.assertEqual(missing.error_message, MISSING_GEMINI_KEY_MESSAGE)
 
         unsupported = AIConfig.model_construct(provider="local", gemini_api_key=None)
         unavailable = DiagnosisEngine(config=unsupported).diagnose("some failure", scan_results=sample_scan())
         self.assertEqual(unavailable.status, DiagnosisStatus.UNAVAILABLE)
         self.assertIn("not available", unavailable.error_message or "")
+
+    def test_missing_key_returns_exact_message_without_selecting_provider(self) -> None:
+        factory = Mock()
+        engine = DiagnosisEngine(
+            config=AIConfig(gemini_api_key=" "),
+            provider_factories={"gemini": factory},
+        )
+        result = engine.diagnose("a Python error", scan_results=sample_scan())
+        self.assertEqual(result.status, DiagnosisStatus.UNAVAILABLE)
+        self.assertEqual(result.error_message, MISSING_GEMINI_KEY_MESSAGE)
+        factory.assert_not_called()
 
     def test_provider_failure_is_sanitized(self) -> None:
         provider = CapturingProvider(RuntimeError("sensitive provider response and test-key"))
@@ -115,6 +142,24 @@ class DiagnosisEngineTests(unittest.TestCase):
             "failure", scan_results=sample_scan()
         )
         self.assertNotIn("private provider content", result.model_dump_json())
+
+    def test_specific_sanitized_provider_message_is_preserved(self) -> None:
+        provider = CapturingProvider(DiagnosisResult(
+            status=DiagnosisStatus.ERROR,
+            summary="Gemini request timed out.",
+            error_message="Gemini request timed out.",
+        ))
+        result = DiagnosisEngine(config=AIConfig(gemini_api_key="test-key"), provider=provider).diagnose(
+            "failure", scan_results=sample_scan()
+        )
+        self.assertEqual(result.error_message, "Gemini request timed out.")
+
+    def test_generic_provider_fallback_is_used_without_safe_message(self) -> None:
+        provider = CapturingProvider(DiagnosisResult(status=DiagnosisStatus.ERROR))
+        result = DiagnosisEngine(config=AIConfig(gemini_api_key="test-key"), provider=provider).diagnose(
+            "failure", scan_results=sample_scan()
+        )
+        self.assertEqual(result.error_message, "AI provider could not complete the diagnosis.")
 
 
 if __name__ == "__main__":
