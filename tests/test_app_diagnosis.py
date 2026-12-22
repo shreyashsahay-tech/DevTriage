@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from streamlit.testing.v1 import AppTest
 
 from ai.models import DiagnosisResult, DiagnosisStatus, EvidenceItem, Recommendation, RootCause
+from ai.engine import MAX_ERROR_LENGTH
 
 
 class AppDiagnosisTests(unittest.TestCase):
@@ -57,8 +58,8 @@ class AppDiagnosisTests(unittest.TestCase):
         self.app.run()
         self.assertEqual(self.engine.diagnose.call_count, 0)
 
-        self.app.button[1].click().run()
-        self.engine.diagnose.assert_called_once_with("ModuleNotFoundError: demo")
+        self.app.button[0].click().run()
+        self.engine.diagnose.assert_called_once_with("ModuleNotFoundError: demo", include_environment=False)
         rendered = "\n".join(str(item.value) for item in chain(
             self.app.markdown, self.app.caption
         ))
@@ -74,7 +75,7 @@ class AppDiagnosisTests(unittest.TestCase):
 
     def test_result_persists_on_rerun_and_input_change_clears_it(self) -> None:
         self.app.text_area[0].set_value("TypeError: demo")
-        self.app.button[1].click().run()
+        self.app.button[0].click().run()
         calls_after_diagnose = self.engine.diagnose.call_count
         self.app.run()
         self.assertEqual(self.engine.diagnose.call_count, calls_after_diagnose)
@@ -84,28 +85,44 @@ class AppDiagnosisTests(unittest.TestCase):
         self.app.run()
         self.assertNotIn("A likely missing dependency", "\n".join(item.value for item in self.app.markdown))
 
-    def test_new_scan_clears_diagnosis_and_reuses_no_stale_result(self) -> None:
+    def test_session_cooldown_blocks_repeat_submission(self) -> None:
         self.app.text_area[0].set_value("Some error")
-        self.app.button[1].click().run()
-        self.assertIn("A likely missing dependency", "\n".join(item.value for item in self.app.markdown))
         self.app.button[0].click().run()
-        self.assertNotIn("A likely missing dependency", "\n".join(item.value for item in self.app.markdown))
+        self.assertEqual(self.engine.diagnose.call_count, 1)
+        self.app.button[0].click().run()
+        self.assertEqual(self.engine.diagnose.call_count, 1)
+        self.assertTrue(any("Please wait" in str(item.value) for item in self.app.warning))
 
+    def test_blank_and_oversized_input_do_not_start_cooldown(self) -> None:
+        self.app.button[0].click().run()
+        self.assertIsNone(self.app.session_state["last_diagnosis_attempt"])
+        self.app.text_area[0].set_value("x" * (MAX_ERROR_LENGTH + 1))
+        self.app.button[0].click().run()
+        self.assertIsNone(self.app.session_state["last_diagnosis_attempt"])
+        self.assertEqual(self.engine.diagnose.call_count, 0)
+
+    def test_public_dashboard_hides_host_environment_and_scan_history(self) -> None:
+        rendered = "\n".join(item.value for item in self.app.markdown)
+        self.assertNotIn("Environment Diagnostics", rendered)
+        self.assertNotIn("Scan History", rendered)
+        self.assertNotIn("Tool Detection Results", rendered)
+        self.assertNotIn("System Overview", rendered)
+        self.assertEqual(self.engine.diagnose.call_count, 0)
     def test_failed_engine_call_does_not_crash_dashboard(self) -> None:
         self.engine.diagnose.side_effect = RuntimeError("sensitive provider exception")
         self.app.text_area[0].set_value("Some error")
-        self.app.button[1].click().run()
+        self.app.button[0].click().run()
         self.assertFalse(self.app.exception)
         output = "\n".join(str(item.value) for item in chain(self.app.markdown, self.app.error))
         self.assertNotIn("sensitive provider exception", output)
-        self.assertIn("could not be completed", output)
+        self.assertIn("temporarily unavailable", output)
 
     def test_uploader_rotates_after_success_and_preserves_diagnosis(self) -> None:
         self.app.text_area[0].set_value("Some error")
         self.app.file_uploader[0].upload("main.py", b"def run(): pass").run()
         old_key = "diagnosis_source_uploads_0"
 
-        self.app.button[1].click().run()
+        self.app.button[0].click().run()
 
         self.assertEqual(self.app.session_state["diagnosis_upload_generation"], 1)
         self.assertNotIn(old_key, self.app.session_state)
@@ -121,7 +138,7 @@ class AppDiagnosisTests(unittest.TestCase):
         self.app.text_area[0].set_value("Some error")
         self.app.file_uploader[0].upload("main.py", b"def run(): pass").run()
 
-        self.app.button[1].click().run()
+        self.app.button[0].click().run()
 
         self.assertEqual(self.app.session_state["diagnosis_upload_generation"], 1)
         self.assertNotIn("diagnosis_source_uploads_0", self.app.session_state)
@@ -129,25 +146,26 @@ class AppDiagnosisTests(unittest.TestCase):
         self.assertEqual(self.app.file_uploader[0].value, [])
         self.assertIsNone(self.app.session_state["diagnosis_result"])
         rendered = "\n".join(str(item.value) for item in self.app.error)
-        self.assertIn("could not be completed", rendered)
+        self.assertIn("temporarily unavailable", rendered)
         self.assertNotIn("private exception text", rendered)
 
     def test_same_source_files_can_be_uploaded_again_after_reset(self) -> None:
         self.app.text_area[0].set_value("Some error")
         self.app.file_uploader[0].upload("main.py", b"def run(): pass").run()
-        self.app.button[1].click().run()
+        self.app.button[0].click().run()
         self.assertEqual(self.engine.diagnose.call_count, 1)
 
         self.app.file_uploader[0].upload("main.py", b"def run(): pass").run()
+        self.app.session_state["last_diagnosis_attempt"] = 0.0
         self.assertEqual(len(self.app.file_uploader[0].value), 1)
-        self.app.button[1].click().run()
+        self.app.button[0].click().run()
         self.assertEqual(self.engine.diagnose.call_count, 2)
         self.assertEqual(self.app.file_uploader[0].value, [])
 
     def test_source_change_invalidates_previous_diagnosis(self) -> None:
         self.app.text_area[0].set_value("Some error")
         self.app.file_uploader[0].upload("first.py", b"value = 1").run()
-        self.app.button[1].click().run()
+        self.app.button[0].click().run()
         self.assertIn("A likely missing dependency", "\n".join(item.value for item in self.app.markdown))
 
         self.app.file_uploader[0].upload("second.py", b"value = 2").run()
@@ -162,7 +180,7 @@ class AppDiagnosisTests(unittest.TestCase):
             error_message="Gemini API key is not configured. Add GEMINI_API_KEY to your .env file to enable AI diagnosis.",
         )
         self.app.text_area[0].set_value("Some error")
-        self.app.button[1].click().run()
+        self.app.button[0].click().run()
         rendered = "\n".join(str(item.value) for item in chain(self.app.markdown, self.app.caption, self.app.warning))
         self.assertIn("GEMINI_API_KEY", rendered)
         self.assertIn("Add GEMINI_API_KEY to your .env file", rendered)

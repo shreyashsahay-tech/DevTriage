@@ -13,6 +13,7 @@ from ai.config import AIConfig
 from ai.models import DiagnosisRequest, DiagnosisResult, DiagnosisStatus, EvidenceItem, SourceFileContext
 from ai.providers.base import DiagnosisProvider
 from ai.providers.gemini import GeminiDiagnosisProvider
+from ai.usage_limiter import RedisUsageLimiter, UsageProtectionUnavailable, UsageRejected
 from core.analyzer import analyze_diagnostics
 from core.diagnostics import DiagnosticsEngine
 from core.scanner import ToolInfo, run_full_scan
@@ -59,11 +60,13 @@ class DiagnosisEngine:
         provider: DiagnosisProvider | None = None,
         provider_factories: Mapping[str, Callable[[AIConfig], DiagnosisProvider]] | None = None,
         scanner: Callable[[], dict[str, ToolInfo]] = run_full_scan,
+        usage_limiter: RedisUsageLimiter | None = None,
     ) -> None:
         self._config = config
         self._provider = provider
         self._provider_factories = dict(provider_factories or {"gemini": GeminiDiagnosisProvider})
         self._scanner = scanner
+        self._usage_limiter = usage_limiter
 
     def diagnose(
         self,
@@ -71,8 +74,9 @@ class DiagnosisEngine:
         *,
         scan_results: dict[str, ToolInfo] | None = None,
         source_files: list[SourceFileContext] | None = None,
+        include_environment: bool = True,
     ) -> DiagnosisResult:
-        """Diagnose an error using supplied or freshly collected scan results."""
+        """Diagnose an error, optionally including developer environment evidence."""
         if not isinstance(error_text, str) or not error_text.strip():
             return self._failure(DiagnosisStatus.ERROR, "Enter an error message to diagnose.")
         if len(error_text) > MAX_ERROR_LENGTH:
@@ -84,31 +88,42 @@ class DiagnosisEngine:
         cleaned_error = error_text.strip()
         classification = classify_error(cleaned_error)
         try:
-            relevant_tool_names = self._relevant_tool_names(
-                classification, cleaned_error, source_files or []
-            )
-            tools = scan_results if scan_results is not None else self._scanner()
-            diagnostics = DiagnosticsEngine(tools).run_full_analysis()
-            if relevant_tool_names is None:
-                ai_tools = tools
-                ai_findings = diagnostics.findings
+            if include_environment:
+                tools = scan_results if scan_results is not None else self._scanner()
+                relevant_tool_names = self._relevant_tool_names(
+                    classification, cleaned_error, source_files or []
+                )
+                diagnostics = DiagnosticsEngine(tools).run_full_analysis()
+                if relevant_tool_names is None:
+                    ai_tools = tools
+                    ai_findings = diagnostics.findings
+                else:
+                    ai_tools = {
+                        name: info for name, info in tools.items()
+                        if name.casefold() in relevant_tool_names
+                    }
+                    ai_findings = [
+                        finding for finding in diagnostics.findings
+                        if finding.tool.casefold() in relevant_tool_names
+                    ]
+                deterministic = analyze_diagnostics(ai_tools, ai_findings).to_dict()
             else:
-                ai_tools = {
-                    name: info for name, info in tools.items()
-                    if name.casefold() in relevant_tool_names
+                ai_tools = {}
+                ai_findings = []
+                deterministic = {
+                    "overall_assessment": "Environment diagnostics were not requested.",
+                    "problems": [],
+                    "recommendations": [],
                 }
-                ai_findings = [
-                    finding for finding in diagnostics.findings
-                    if finding.tool.casefold() in relevant_tool_names
-                ]
-            deterministic = analyze_diagnostics(ai_tools, ai_findings).to_dict()
             request = DiagnosisRequest(
                 error_text=cleaned_error,
                 environment_context={
-                    "operating_system": platform.system(),
-                    "platform_release": platform.release(),
-                    "architecture": platform.machine(),
-                    "tools": {
+                    **({
+                        "operating_system": platform.system(),
+                        "platform_release": platform.release(),
+                        "architecture": platform.machine(),
+                    } if include_environment else {}),
+                    **({"tools": {
                         name: {
                             "path": info.path,
                             "version": info.version,
@@ -116,7 +131,7 @@ class DiagnosisEngine:
                             "status": info.status,
                         }
                         for name, info in ai_tools.items()
-                    },
+                    }} if include_environment else {}),
                     "error_classification": classification,
                 },
                 diagnostic_findings=[
@@ -164,6 +179,15 @@ class DiagnosisEngine:
             except Exception:
                 return self._failure(DiagnosisStatus.UNAVAILABLE, "AI provider could not be initialized.", provider=config.provider)
 
+        lease = None
+        if self._usage_limiter is not None:
+            try:
+                lease = self._usage_limiter.acquire()
+            except UsageRejected as exc:
+                return self._failure(DiagnosisStatus.UNAVAILABLE, str(exc), provider=config.provider)
+            except UsageProtectionUnavailable:
+                return self._failure(DiagnosisStatus.UNAVAILABLE, "Diagnosis is temporarily unavailable. Please try again later.", provider=config.provider)
+
         try:
             response = provider.diagnose(request)
             if isinstance(response, DiagnosisResult):
@@ -186,6 +210,12 @@ class DiagnosisEngine:
             )
         except Exception:
             return self._failure(DiagnosisStatus.ERROR, "AI diagnosis failed; try again later.", provider=config.provider)
+        finally:
+            if lease is not None:
+                try:
+                    self._usage_limiter.release(lease)
+                except Exception:
+                    pass
 
     @staticmethod
     def _relevant_tool_names(

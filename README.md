@@ -98,6 +98,8 @@ AI_TIMEOUT_SECONDS=30
 
 `GEMINI_API_KEY` is required for AI diagnosis. `GEMINI_MODEL` is configurable and defaults to `gemini-3.5-flash-lite`. Model access depends on the Google API project and credential being used; a configured key does not guarantee access to every model. `AI_TIMEOUT_SECONDS` defaults to 30 and must be greater than zero and no more than 300. `AI_PROVIDER` currently accepts only `gemini`.
 
+Public diagnosis usage protection requires `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`. Set both as local environment variables or in the root of Streamlit Community Cloud's Secrets configuration. Do not commit these values. Diagnosis fails closed when usage protection is unavailable. The defaults are a 10-second per-session cooldown, 50 provider attempts per UTC day, and two concurrent attempts.
+
 DevTriage loads `.env` from the project root using `override=False`. A variable already present in the process environment takes precedence over the same variable in `.env`. On Windows, check only whether a variable is set without displaying its value:
 
 ```powershell

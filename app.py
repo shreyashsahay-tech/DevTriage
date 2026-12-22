@@ -1,23 +1,19 @@
-﻿import platform
 import hashlib
-import sys
+import time
 
 import streamlit as st
 
 # ---------------- MODULE IMPORTS ----------------
 
-from core.scanner import run_full_scan
-from core.diagnostics import DiagnosticsEngine, Severity
-from core.analyzer import analyze_diagnostics
-from database.db import DatabaseManager, quick_store_scan
-from ai.engine import DiagnosisEngine
+from ai.engine import DiagnosisEngine, MAX_ERROR_LENGTH
 from ai.models import DiagnosisStatus
 from ai.source_context import LANGUAGES, prepare_source_files
+from ai.usage_limiter import RedisUsageLimiter
 
 # ---------------- PAGE CONFIGURATION ----------------
 
 st.set_page_config(
-    page_title="DevTriage | Developer Environment Doctor",
+    page_title="DevTriage | AI Error Diagnosis",
     page_icon="🩺",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -90,241 +86,43 @@ st.markdown("""
 
 with st.sidebar:
     st.markdown("## 🩺 DevTriage")
-    st.caption("DEVELOPER ENVIRONMENT DOCTOR")
+    st.caption("AI ERROR DIAGNOSIS")
 
     st.divider()
 
-    st.markdown("### Navigation")
-    st.markdown("◈  Dashboard")
-    st.markdown("◷  Diagnostics")
-    st.markdown("⚙  Settings")
-
-    st.divider()
-
-    st.caption("VERSION 0.1.0")
-    st.caption("Built for developers.")
+    st.caption("Paste an error and get an evidence-based diagnosis.")
 
 
 # ---------------- HEADER ----------------
 
 st.markdown(
-    '<div class="main-title">Developer Dashboard</div>',
+    '<div class="main-title">AI Error Diagnosis</div>',
     unsafe_allow_html=True,
 )
 
 st.markdown(
     '<div class="subtitle">'
-    'Understand your environment. Detect problems. Fix them.'
+    'Understand development errors with practical, evidence-based guidance.'
     '</div>',
     unsafe_allow_html=True,
 )
 
 
-# ---------------- SYSTEM INFORMATION ----------------
+# ---------------- DIAGNOSIS STATE ----------------
 
-st.markdown("### System Overview")
-
-col1, col2, col3 = st.columns(3)
-
-with col1:
-    st.markdown("**OPERATING SYSTEM**")
-    st.markdown(f"🖥️ {platform.system()} {platform.release()}")
-
-with col2:
-    st.markdown("**PYTHON VERSION**")
-    st.markdown(f"🐍 {platform.python_version()}")
-
-with col3:
-    st.markdown("**ARCHITECTURE**")
-    st.markdown(f"⚙️ {platform.machine()}")
-
-
-st.divider()
-
-
-# ---------------- ENVIRONMENT DIAGNOSTICS ----------------
-
-st.markdown("### Environment Diagnostics")
-
-st.caption("Check whether essential development tools are accessible.")
-
-# Initialize database
-if "db" not in st.session_state:
-    st.session_state["db"] = DatabaseManager()
-
-db = st.session_state["db"]
-
-# Initialize scan state
-if "scan_results" not in st.session_state:
-    st.session_state["scan_results"] = None
-if "analysis" not in st.session_state:
-    st.session_state["analysis"] = None
-if "scan_history" not in st.session_state:
-    st.session_state["scan_history"] = db.list_scans(limit=10)
-if "diagnosis_result" not in st.session_state:
-    st.session_state["diagnosis_result"] = None
-if "diagnosis_error_text" not in st.session_state:
-    st.session_state["diagnosis_error_text"] = None
-if "diagnosis_error_notice" not in st.session_state:
-    st.session_state["diagnosis_error_notice"] = None
-if "diagnosis_upload_generation" not in st.session_state:
-    st.session_state["diagnosis_upload_generation"] = 0
-
-if st.button("Run Environment Scan", use_container_width=True):
-
-    # A fresh environment snapshot invalidates a diagnosis based on older context.
-    st.session_state["diagnosis_result"] = None
-
-    # Run scanner
-    tool_results = run_full_scan()
-    st.session_state["scan_results"] = tool_results
-
-    # Run diagnostics
-    diagnostics_engine = DiagnosticsEngine(tool_results)
-    diag_results = diagnostics_engine.run_full_analysis()
-    st.session_state["analysis"] = {
-        "findings": diag_results.findings,
-        "healthy": diag_results.healthy,
-        "timestamp": diag_results.timestamp,
-    }
-
-    # Store in database
-    quick_store_scan(
-        scan_name=f"scan_{diag_results.timestamp}",
-        tool_results=tool_results,
-        scan_healthy=diag_results.healthy,
-        description=f"Environment scan performed on {diag_results.timestamp}",
-    )
-
-    # Refresh history
-    st.session_state["scan_history"] = db.list_scans(limit=50)
-
-    # Run analyzer for recommendations
-    analysis_result = analyze_diagnostics(tool_results, diag_results.findings)
-    st.session_state["analysis_result"] = analysis_result
-
-
-if "scan_results" in st.session_state and st.session_state["scan_results"]:
-
-    results = st.session_state["scan_results"]
-
-    st.markdown("#### Tool Detection Results")
-
-    for tool_name, info in results.items():
-        col1, col2, col3 = st.columns([3, 1, 1])
-
-        with col1:
-            if info.healthy:
-                st.success(f"{tool_name}: {info.status}")
-            elif info.path is not None:
-                st.warning(f"{tool_name}: {info.status}")
-            else:
-                st.error(f"{tool_name}: {info.status}")
-
-        with col2:
-            if info.version:
-                st.caption(f"v{info.version}")
-            else:
-                st.caption("version unknown")
-
-        with col3:
-            if info.path:
-                st.caption(f"at: {info.path}")
-            else:
-                st.caption("not found")
-
-    st.divider()
-
-    # Display diagnostic findings
-    if "analysis" in st.session_state and st.session_state["analysis"]:
-        analysis = st.session_state["analysis"]
-        findings = analysis.get("findings", [])
-
-        if findings:
-            st.markdown("#### Diagnostic Findings")
-
-            
-            # Group by severity
-            critical_findings = [
-                f for f in findings if f.severity.value == "critical"
-            ]
-            warning_findings = [
-                f for f in findings if f.severity.value == "warning"
-            ]
-            info_findings = [
-                f for f in findings if f.severity.value == "info"
-            ]
-
-            if critical_findings:
-                st.error(f"Critical Issues ({len(critical_findings)})")
-                for finding in critical_findings:
-                    st.markdown(f"- **{finding.tool}**: {finding.message}")
-                    if finding.suggestion:
-                        st.caption(f"Suggestion: {finding.suggestion}")
-
-            if warning_findings:
-                st.warning(f"Warnings ({len(warning_findings)})")
-                for finding in warning_findings:
-                    st.markdown(f"- **{finding.tool}**: {finding.message}")
-                    if finding.suggestion:
-                        st.caption(f"Suggestion: {finding.suggestion}")
-
-            if info_findings:
-                st.info(f"Info ({len(info_findings)})")
-                for finding in info_findings:
-                    st.markdown(f"- **{finding.tool}**: {finding.message}")
-
-
-            st.divider()
-
-            # Display analyzer recommendations
-            if "analysis_result" in st.session_state and st.session_state["analysis_result"]:
-                ana_result = st.session_state["analysis_result"]
-                if ana_result.problems:
-                    st.markdown("#### Recommendations")
-
-                    # Sort by priority
-                    sorted_recs = sorted(
-                        ana_result.recommendations,
-                        key=lambda r: r.get("priority", 99),
-                    )
-                    for rec in sorted_recs:
-                        st.markdown(f"- {rec.get('text', '')}")
-        else:
-            st.success("All tools are healthy and properly configured!")
-    else:
-        st.info("Run your first environment scan to inspect development tools.")
-
-
-st.divider()
-
-
-# ---------------- SCAN HISTORY ----------------
-
-st.markdown("#### Scan History")
-
-if st.session_state["scan_history"]:
-    for scan in st.session_state["scan_history"][-10:]:  # Show last 10
-        scan_id = scan.get("id", "unknown")
-        scan_name = scan.get("scan_name", "unknown")
-        timestamp = scan.get("timestamp", "unknown")
-        healthy = scan.get("healthy", False)
-
-        col1, col2 = st.columns([4, 1])
-        with col1:
-            st.caption(f"{scan_name} - {timestamp[:16] if timestamp else 'N/A'}")
-        with col2:
-            st.caption("✓" if healthy else "✗")
-else:
-    st.caption("No scans yet. Run a scan to see history.")
-
-
-st.divider()
-
+for state_key, default in {
+    "diagnosis_result": None,
+    "diagnosis_error_text": None,
+    "diagnosis_error_notice": None,
+    "diagnosis_upload_generation": 0,
+    "last_diagnosis_attempt": None,
+}.items():
+    if state_key not in st.session_state:
+        st.session_state[state_key] = default
 
 # ---------------- ERROR INPUT ----------------
 
-st.markdown("### Analyze an Error")
+st.markdown("### Diagnose an Error")
 
 st.caption(
     "Paste a Python traceback, JavaScript or Node.js error, C++ compiler output, "
@@ -373,37 +171,44 @@ if st.session_state["diagnosis_error_text"] != error_input:
     st.session_state["diagnosis_error_notice"] = None
     st.session_state["diagnosis_error_text"] = error_input
 
+def _run_diagnosis(error_input, source_files):
+    try:
+        engine = DiagnosisEngine(usage_limiter=RedisUsageLimiter.from_env())
+        if source_files:
+            diagnosis = engine.diagnose(
+                error_input,
+                source_files=source_files,
+                include_environment=False,
+            )
+        else:
+            diagnosis = engine.diagnose(error_input, include_environment=False)
+        st.session_state["diagnosis_result"] = diagnosis
+        st.session_state["diagnosis_error_notice"] = None
+        st.session_state["diagnosis_error_text"] = error_input
+    except Exception:
+        # Keep provider, store, and environment exception details out of the UI.
+        st.session_state["diagnosis_result"] = None
+        st.session_state["diagnosis_error_notice"] = (
+            "Diagnosis is temporarily unavailable. Please try again later."
+        )
+    finally:
+        st.session_state["diagnosis_upload_generation"] += 1
+        st.session_state["diagnosis_source_signature"] = hashlib.sha256().hexdigest()
+        st.rerun()
+
 if st.button("Diagnose Error", use_container_width=True):
     if not error_input.strip():
         st.warning("Please paste an error message before requesting a diagnosis.")
+    elif len(error_input) > MAX_ERROR_LENGTH:
+        st.warning(f"Error input is too long; the limit is {MAX_ERROR_LENGTH} characters.")
     else:
-        try:
-            scan_results = st.session_state.get("scan_results")
-            engine = DiagnosisEngine()
-            if scan_results and source_files:
-                diagnosis = engine.diagnose(
-                    error_input, scan_results=scan_results, source_files=source_files
-                )
-            elif source_files:
-                diagnosis = engine.diagnose(error_input, source_files=source_files)
-            elif scan_results:
-                diagnosis = engine.diagnose(error_input, scan_results=scan_results)
-            else:
-                diagnosis = engine.diagnose(error_input)
-            st.session_state["diagnosis_result"] = diagnosis
-            st.session_state["diagnosis_error_notice"] = None
-            st.session_state["diagnosis_error_text"] = error_input
-        except Exception:
-            # Keep provider or environment exception details out of the UI.
-            st.session_state["diagnosis_result"] = None
-            st.session_state["diagnosis_error_notice"] = (
-                "Diagnosis could not be completed. Please try again later."
-            )
-        finally:
-            # Rotate the widget key so Streamlit drops its previous UploadedFile state.
-            st.session_state["diagnosis_upload_generation"] += 1
-            st.session_state["diagnosis_source_signature"] = hashlib.sha256().hexdigest()
-            st.rerun()
+        now = time.monotonic()
+        last_attempt = st.session_state.get("last_diagnosis_attempt")
+        if last_attempt is not None and now - last_attempt < 10:
+            st.warning(f"Please wait {max(1, int(10 - (now - last_attempt)))} seconds before trying again.")
+        else:
+            st.session_state["last_diagnosis_attempt"] = now
+            _run_diagnosis(error_input, source_files)
 
 if st.session_state.get("diagnosis_error_notice"):
     st.error(st.session_state["diagnosis_error_notice"])
@@ -458,5 +263,5 @@ if diagnosis is not None:
 st.divider()
 
 st.caption(
-    "DevTriage v0.1.0 | Developer Environment Doctor"
+    "DevTriage v0.1.0 | AI ERROR DIAGNOSIS"
 )

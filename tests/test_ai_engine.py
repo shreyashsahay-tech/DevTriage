@@ -236,6 +236,102 @@ class DiagnosisEngineTests(unittest.TestCase):
         assert provider.request is not None
         self.assertNotIn("Java", provider.request.environment_context["tools"])
 
+    def test_environment_scanning_can_be_disabled_without_host_context(self) -> None:
+        provider = CapturingProvider()
+        scanner = Mock(return_value=scan_with_missing_java())
+        source = SourceFileContext(filename="main.py", language="Python", content="print(missing)")
+        result = DiagnosisEngine(
+            config=AIConfig(gemini_api_key="test-key"),
+            provider=provider,
+            scanner=scanner,
+        ).diagnose(
+            "NameError: missing", source_files=[source], include_environment=False
+        )
+
+        self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
+        scanner.assert_not_called()
+        assert provider.request is not None
+        self.assertEqual(provider.request.environment_context, {
+            "error_classification": provider.request.environment_context["error_classification"]
+        })
+        self.assertEqual(provider.request.environment_context["error_classification"]["language_or_tool"], "Python")
+        self.assertEqual(provider.request.diagnostic_findings, [])
+        self.assertEqual(provider.request.deterministic_analysis["problems"], [])
+        self.assertEqual(provider.request.source_files, [source])
+
+    def test_invalid_input_does_not_acquire_usage_lease(self) -> None:
+        limiter = Mock()
+        engine = DiagnosisEngine(config=AIConfig(gemini_api_key="test-key"), usage_limiter=limiter)
+        result = engine.diagnose("  ", include_environment=False)
+        self.assertEqual(result.status, DiagnosisStatus.ERROR)
+        limiter.acquire.assert_not_called()
+
+    def test_provider_failure_consumes_admission_and_releases_lease(self) -> None:
+        provider = CapturingProvider(TimeoutError("timeout"))
+        limiter = Mock()
+        limiter.acquire.return_value = "lease"
+        result = DiagnosisEngine(
+            config=AIConfig(gemini_api_key="test-key"), provider=provider, usage_limiter=limiter
+        ).diagnose("Example error", include_environment=False)
+        self.assertEqual(result.status, DiagnosisStatus.ERROR)
+        limiter.acquire.assert_called_once_with()
+        limiter.release.assert_called_once_with("lease")
+
+    def test_usage_protection_outage_blocks_provider(self) -> None:
+        from ai.usage_limiter import UsageProtectionUnavailable
+
+        provider = CapturingProvider()
+        limiter = Mock()
+        limiter.acquire.side_effect = UsageProtectionUnavailable("private backend detail")
+        result = DiagnosisEngine(
+            config=AIConfig(gemini_api_key="test-key"), provider=provider, usage_limiter=limiter
+        ).diagnose("Example error", include_environment=False)
+        self.assertEqual(result.status, DiagnosisStatus.UNAVAILABLE)
+        self.assertIsNone(provider.request)
+        self.assertNotIn("private backend detail", result.model_dump_json())
+
+    def test_global_admission_rejection_blocks_provider(self) -> None:
+        from ai.usage_limiter import UsageRejected
+
+        provider = CapturingProvider()
+        limiter = Mock()
+        limiter.acquire.side_effect = UsageRejected("Daily diagnosis capacity has been reached.")
+        result = DiagnosisEngine(
+            config=AIConfig(gemini_api_key="test-key"), provider=provider, usage_limiter=limiter
+        ).diagnose("Example error", include_environment=False)
+        self.assertEqual(result.status, DiagnosisStatus.UNAVAILABLE)
+        self.assertIsNone(provider.request)
+        limiter.release.assert_not_called()
+
+    def test_release_failure_does_not_expose_sensitive_data(self) -> None:
+        provider = CapturingProvider()
+        limiter = Mock()
+        limiter.acquire.return_value = "lease"
+        limiter.release.side_effect = RuntimeError("private source and token material")
+        result = DiagnosisEngine(
+            config=AIConfig(gemini_api_key="test-key"), provider=provider, usage_limiter=limiter
+        ).diagnose("Example error", include_environment=False)
+        self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
+        serialized = result.model_dump_json()
+        self.assertNotIn("private source", serialized)
+        self.assertNotIn("token material", serialized)
+
+    def test_dashboard_explicitly_disables_environment_scanning(self) -> None:
+        provider = CapturingProvider()
+        scanner = Mock(return_value=scan_with_missing_java())
+        engine = DiagnosisEngine(
+            config=AIConfig(gemini_api_key="test-key"),
+            provider=provider,
+            scanner=scanner,
+        )
+        result = engine.diagnose("NameError: missing", include_environment=False)
+
+        self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
+        scanner.assert_not_called()
+        assert provider.request is not None
+        self.assertNotIn("tools", provider.request.environment_context)
+        self.assertEqual(provider.request.diagnostic_findings, [])
+
     def test_missing_key_and_unavailable_provider_are_structured(self) -> None:
         missing = DiagnosisEngine(config=AIConfig()).diagnose("some failure", scan_results=sample_scan())
         self.assertEqual(missing.status, DiagnosisStatus.UNAVAILABLE)
