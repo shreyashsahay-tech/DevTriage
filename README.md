@@ -1,73 +1,49 @@
 # DevTriage
 
-## Project overview
+DevTriage is a public Streamlit application for AI-assisted debugging. Paste a development error or traceback, optionally add source files, and receive a structured diagnosis. Visitors do not need a local Python installation, account, or personal API key.
 
-DevTriage is a local Streamlit application for inspecting a developer environment and diagnosing software errors. It combines deterministic checks of installed tools with an optional Gemini diagnosis. Users can also provide selected source files as additional context.
-
-The environment scan and its history are local. When AI diagnosis is requested, the submitted error and any accepted source files are sent to the configured Gemini provider.
+The public dashboard does not scan a visitor's computer, display the hosting server's tool inventory, or show scan history. Scanner, diagnostics, analyzer, and SQLite modules remain in the repository for future local functionality.
 
 ## Features
 
-- Detects Python, Git, Node.js, npm, Java, GCC, and G++.
-- Reports deterministic missing-tool, configuration, and version findings.
-- Classifies common Python, JavaScript/Node.js, and C++ error signatures.
-- Sends a structured diagnosis request to Gemini and validates the response with Pydantic models.
-- Filters scanner context by the likely language and explicit cross-language references before including it in the AI request. The full environment scan remains available in the dashboard.
-- Accepts optional source files in common programming and markup languages, subject to extension, encoding, filename, and size checks.
-- Stores environment scan history in a local SQLite database.
-- Displays suggested commands as text. DevTriage does not run commands from an AI response.
+- Diagnose Python, JavaScript/Node.js, C/C++, and other development errors through Gemini.
+- Add optional source files for code-aware context.
+- Apply deterministic error classification and preserve uncertainty in the diagnosis.
+- Validate provider responses against Pydantic models and display root causes, evidence, recommendations, and limitations.
+- Show suggested commands as text for review. DevTriage never runs AI-suggested commands.
+- Protect the owner-provided Gemini credential with Redis-backed request admission. Visitors do not supply API keys or create accounts.
 
 ## Architecture and data flow
 
-The dashboard has two related paths. An environment scan runs the scanner, deterministic diagnostics, and analyzer, then displays and stores the scan. Diagnosis reuses the saved scan when available; otherwise, the engine runs a scan. The engine classifies the error, scopes the AI-facing environment context, and creates a `DiagnosisRequest`. The Gemini provider serializes that request, requests structured JSON, and validates the result against the Pydantic response model.
+The public dashboard validates the error length and any selected source files, then calls `DiagnosisEngine` with environment scanning explicitly disabled. The engine classifies the error, retains supplied source context, and requests a Redis usage lease before calling Gemini. Redis receives only usage counters and temporary lease identifiers. It does not receive error text, source code, or API keys.
 
 ```mermaid
 flowchart TD
-    User[User] --> Dashboard[Streamlit dashboard]
-
-    Dashboard -->|Run Environment Scan| Scanner[core.scanner]
-    Scanner --> Diagnostics[core.diagnostics]
-    Diagnostics --> Analyzer[core.analyzer]
-    Scanner --> History[(SQLite scan history)]
-    Diagnostics --> Dashboard
-    Analyzer --> Dashboard
-
-    User -->|Error text and optional source files| Dashboard
-    Dashboard -->|Accepted source text| SourceContext[ai.source_context]
-    Dashboard --> Engine[ai.engine DiagnosisEngine]
-    Scanner -. saved scan or fresh scan .-> Engine
-    SourceContext --> Engine
-    Engine -->|Classify and scope environment evidence| Request[DiagnosisRequest]
-    Request --> Gemini[GeminiDiagnosisProvider]
-    Gemini -->|Structured JSON| Validate[Pydantic response validation]
-    Validate --> Dashboard
+    User[Visitor] -->|Error text and optional source files| UI[Streamlit dashboard]
+    UI -->|Validate and redact| Source[ai.source_context]
+    UI -->|include_environment false| Engine[DiagnosisEngine]
+    UI -->|10-second per-session cooldown| Engine
+    Engine -->|Atomic quota and concurrency admission| Redis[(Upstash Redis REST)]
+    Engine -->|DiagnosisRequest| Gemini[Gemini provider]
+    Gemini -->|Structured JSON| Validate[Pydantic validation]
+    Validate --> UI
+    UI -->|Show result or safe failure; after either outcome reset uploader and rerun| User
 ```
 
-The provider interface is separate from orchestration, but Gemini is currently the only configured provider. `core/` remains responsible for environment scanning and deterministic analysis; AI context filtering is performed in `ai/engine.py` and does not remove findings from the dashboard scan.
+`core/` and `database/` contain environment-scanning and local scan-history functionality, but these components are not invoked or displayed in the current public diagnosis workflow. Gemini is the only implemented AI provider.
 
-When a scan is run, the database records its timestamp, health, and detected tool data, including executable paths and versions. The database does not store submitted error text, uploaded source, or diagnosis results.
+## Technology and prerequisites
 
-## Technology stack
+- Python 3.11 or newer for local PowerShell and Dev Container development.
+- Python 3.12 selected in Streamlit Community Cloud deployment settings.
+- Packages declared in `requirements.txt`, including Streamlit, Pydantic, `google-genai==3.12.0`, `python-dotenv`, and `requests`.
+- Server-side Gemini and Upstash credentials for diagnosis and usage protection.
 
-- Python 3.11 or newer
-- Streamlit for the dashboard
-- Pydantic for validated request and response models
-- `google-genai` for Gemini API access
-- `python-dotenv` for loading project configuration
-- SQLite for local environment scan history
-- pytest for the test suite (installed separately; not included in runtime requirements)
+`pytest` is a development tool and is not included in the runtime requirements. The project does not currently have a separate development dependency manifest.
 
-Runtime dependencies are listed in `requirements.txt`. There is no `pyproject.toml` or development requirements file at this time.
+## Install locally on Windows
 
-## Prerequisites
-
-- Windows with PowerShell.
-- Python 3.11 or newer available as `python` in PowerShell.
-- A Google AI Studio API key to use Gemini diagnosis. Environment scanning and deterministic dashboard diagnostics do not require an AI key.
-
-## Installation
-
-From PowerShell, create a virtual environment and install the project dependencies:
+From PowerShell:
 
 ```powershell
 cd D:\Development\Projects\DevTriage
@@ -78,49 +54,65 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-The version check should report Python 3.11 or newer. If PowerShell blocks activation, either use the virtual environment's Python executable directly (shown below), or allow activation for the current PowerShell process only:
+Use Python 3.11 or newer. If PowerShell blocks activation, either run commands with `\.venv\Scripts\python.exe` directly or allow activation for the current process only:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\.venv\Scripts\Activate.ps1
 ```
 
+## Dev Container
+
+`.devcontainer/devcontainer.json` uses `mcr.microsoft.com/devcontainers/python:1-3.11-bookworm`. Its content setup installs `requirements.txt` and Streamlit, forwards port 8501, and starts `streamlit run app.py` after attaching to the container. The configured Dev Container command passes `--server.enableCORS false` and `--server.enableXsrfProtection false`; these are Dev Container startup flags, not Community Cloud settings.
+
 ## Configuration
 
-Create a `.env` file in the repository root. The file is ignored by Git. Obtain a key from the [Google AI Studio API keys page](https://aistudio.google.com/apikey), then set the following values in `.env`:
+### Local `.env`
+
+Create an untracked `.env` file in the repository root for Gemini settings. `AIConfig` loads that file using `override=False`, so an existing process environment variable takes precedence. The public app reads the Upstash variables directly from the process environment before diagnosis; it does not load those two values from `.env` itself.
 
 ```env
 AI_PROVIDER=gemini
-GEMINI_API_KEY=your_google_ai_studio_api_key
+GEMINI_API_KEY=replace_with_your_gemini_key
 GEMINI_MODEL=gemini-3.5-flash-lite
 AI_TIMEOUT_SECONDS=30
 ```
 
-`GEMINI_API_KEY` is required for AI diagnosis. `GEMINI_MODEL` is configurable and defaults to `gemini-3.5-flash-lite`. Model access depends on the Google API project and credential being used; a configured key does not guarantee access to every model. `AI_TIMEOUT_SECONDS` defaults to 30 and must be greater than zero and no more than 300. `AI_PROVIDER` currently accepts only `gemini`.
-
-Public diagnosis usage protection requires `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`. Set both as local environment variables or in the root of Streamlit Community Cloud's Secrets configuration. Do not commit these values. Diagnosis fails closed when usage protection is unavailable. The defaults are a 10-second per-session cooldown, 50 provider attempts per UTC day, and two concurrent attempts.
-
-DevTriage loads `.env` from the project root using `override=False`. A variable already present in the process environment takes precedence over the same variable in `.env`. On Windows, check only whether a variable is set without displaying its value:
+For local PowerShell runs, provide Upstash credentials as process environment variables in the same terminal that starts Streamlit:
 
 ```powershell
-Test-Path Env:GEMINI_API_KEY
-Test-Path Env:GEMINI_MODEL
-Test-Path Env:GOOGLE_GEMINI_BASE_URL
+$env:UPSTASH_REDIS_REST_URL = "https://your-database.upstash.io"
+$env:UPSTASH_REDIS_REST_TOKEN = "replace_with_your_upstash_rest_token"
 ```
 
-The Google Gen AI SDK recognizes `GOOGLE_GEMINI_BASE_URL` as a custom Gemini endpoint. When using Google's official Gemini Developer API, unset that variable in the process that starts DevTriage:
+Never commit `.env`, keys, Redis URLs, or tokens. Do not paste credential values into logs, screenshots, or issue reports.
 
-```powershell
-Remove-Item Env:GOOGLE_GEMINI_BASE_URL -ErrorAction SilentlyContinue
-```
+| Variable | Required | Default or behavior |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Yes for diagnosis | Owner-provided Gemini credential; kept server-side. |
+| `UPSTASH_REDIS_REST_URL` | Yes for public usage protection | Upstash Redis REST endpoint. |
+| `UPSTASH_REDIS_REST_TOKEN` | Yes for public usage protection | Upstash REST token. |
+| `AI_PROVIDER` | Optional | `gemini`; currently the only supported provider. |
+| `GEMINI_MODEL` | Optional | `gemini-3.5-flash-lite`. |
+| `AI_TIMEOUT_SECONDS` | Optional | `30`; must be greater than 0 and no more than 300. |
 
-This removes it from the current PowerShell process only. Restart Streamlit after changing the launching process environment.
+`GOOGLE_GEMINI_BASE_URL` is not a DevTriage setting, but the Google Gen AI SDK recognizes it as an endpoint override. Leave it unset when using Google's standard Gemini Developer API route.
 
-Do not commit `.env` or share API keys in logs, screenshots, issue reports, or shell output.
+### Usage protection
 
-## Running the application
+The public workflow uses these defaults:
 
-With the virtual environment activated:
+- 10-second cooldown per Streamlit session.
+- 50 admitted provider attempts per UTC day.
+- At most two concurrent provider attempts.
+
+Admission is checked atomically in Redis immediately before provider execution. Blank or oversized input and requests rejected by cooldown or global admission do not consume provider quota. Once admitted, an attempt counts even if Gemini later fails or times out. Concurrency leases are released after provider execution and expire automatically if a request is abandoned. If Redis is not configured or unavailable, diagnosis fails closed and Gemini is not called.
+
+The per-session cooldown is a usability measure, not the global limit; starting another session does not reset the Redis-backed global daily cap.
+
+## Run DevTriage
+
+With the virtual environment active:
 
 ```powershell
 python -m streamlit run app.py
@@ -132,78 +124,74 @@ Without activation:
 .\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-Streamlit prints the local address in the terminal. If the default port is already in use, select another port:
+Streamlit displays the local address in the terminal. To use another port:
 
 ```powershell
 python -m streamlit run app.py --server.port 8502
 ```
 
-## Using DevTriage
+## Use the public diagnosis workflow
 
-1. Select **Run Environment Scan** to detect the supported developer tools and view deterministic findings and recommendations.
-2. Paste an error or traceback into **Analyze an Error**. The text input limit is 20,000 characters.
-3. Optionally select source files. Review the accepted and skipped file feedback.
-4. Select **Diagnose Error**. The dashboard sends the error, available environment context, deterministic findings, and accepted source context to Gemini.
-5. Review the diagnosis overview, likely root causes, evidence, recommendations, suggested commands, verification steps, and limitations.
+1. Paste an error or traceback into the multiline error field. Inputs are limited to 20,000 characters.
+2. Optionally open **Add source files** and select supported source files.
+3. Review accepted or skipped file feedback and the provider disclosure.
+4. Select **Diagnose error**. The dashboard shows a loading indicator, then the diagnosis or a safe error/capacity message.
+5. Review the summary, likely root causes, evidence, recommended steps, suggested commands, and limitations.
 
-Diagnosis runs only after the button is selected. Suggested commands are displayed for the user and are never executed by DevTriage. A fresh environment scan or changed diagnosis input invalidates a previous diagnosis result.
+The language/category/severity line is a heuristic classification from the submitted error text, not a confirmed Gemini finding. Diagnosis results persist across ordinary reruns and clear when relevant input changes.
 
 ## Source-code handling and security
 
-Source upload is optional. Accepted source content is sent to the configured Gemini provider when diagnosis runs; do not upload code you are not authorized to share with that provider.
+Accepted source code is sent to the configured Gemini provider only when diagnosis is requested. Do not upload code you are not authorized to share with that provider.
 
-Supported filename extensions:
+Supported extensions include `.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.java`, `.c`, `.cpp`, `.h`, `.hpp`, `.cs`, `.go`, `.rs`, `.rb`, `.php`, `.swift`, `.kt`, `.sh`, `.sql`, `.html`, and `.css`.
 
-| Language or file type | Extensions |
-| --- | --- |
-| Python | `.py` |
-| JavaScript | `.js`, `.jsx` |
-| TypeScript | `.ts`, `.tsx` |
-| Java | `.java` |
-| C and C++ | `.c`, `.cpp`, `.h`, `.hpp` |
-| C# | `.cs` |
-| Go | `.go` |
-| Rust | `.rs` |
-| Ruby | `.rb` |
-| PHP | `.php` |
-| Swift | `.swift` |
-| Kotlin | `.kt` |
-| Shell | `.sh` |
-| SQL | `.sql` |
-| HTML and CSS | `.html`, `.css` |
+Streamlit rejects individual uploads larger than 1 MB at the server level (`.streamlit/config.toml`). The application has stricter source-context limits: at most five accepted files, 50 KB per file, and 100 KB total. It rejects unsupported extensions, sensitive filenames (including `.env` and common credential/private-key names), empty files, binary data, and invalid UTF-8. Uploaded filenames are reduced to basenames.
 
-The upload handler accepts at most 5 files, with a maximum of 50 KB per file and 100 KB total. It skips unsupported extensions, sensitive filenames (including `.env` and `.env.*`, credential-related names, and common private-key formats), empty files, binary data, and content that is not valid UTF-8. Directory components are removed from uploaded filenames. Archives and executables are not accepted as source files.
+Before constructing source context, DevTriage redacts recognizable secret assignments and token patterns, including common API-key, password, token, GitHub, AWS access-key, and bearer-token forms. This is heuristic redaction, not a complete secret scanner; unrecognized formats may remain. Review files before upload.
 
-Before creating source context, the handler redacts common secret assignments and recognizable token formats, including common API-key, password, token, GitHub, AWS access-key, and bearer-token patterns. This is heuristic redaction, not a complete secret scanner. Secrets in unrecognized formats or code structures may remain; inspect source before uploading.
+Uploaded code is untrusted text. DevTriage does not execute, import, compile, or evaluate it. Source files are not written to disk or SQLite. While files are selected and diagnosis is running, Streamlit and the app hold upload bytes/source text in memory. After a diagnosis attempt, the dashboard rotates the uploader key and reruns to clear prior widget state; immediate erasure from process memory cannot be guaranteed.
 
-Uploaded code is treated as untrusted text. DevTriage does not execute, import, compile, or evaluate it. It does not write uploaded source or diagnosis results to SQLite. While selected and while diagnosis is running, uploaded bytes and decoded source are held in memory. After a diagnosis attempt, the dashboard rotates the uploader widget key and reruns to clear the previous uploader state. This reduces retention in the app's session state but cannot guarantee immediate erasure from Python or Streamlit memory.
+## Streamlit Community Cloud deployment
+
+1. Push the project to the GitHub repository used for deployment.
+2. In Streamlit Community Cloud, create an app using the repository, branch, and root entrypoint `app.py`.
+3. In Advanced settings, select Python 3.12.
+4. Add these root-level values in the Cloud Secrets field using real credentials held only by the service owner:
+
+```toml
+GEMINI_API_KEY = "replace_with_your_gemini_key"
+UPSTASH_REDIS_REST_URL = "replace_with_your_upstash_rest_url"
+UPSTASH_REDIS_REST_TOKEN = "replace_with_your_upstash_rest_token"
+```
+
+Optional root-level secrets are `AI_PROVIDER`, `GEMINI_MODEL`, and `AI_TIMEOUT_SECONDS`. Streamlit exposes root-level secrets as environment variables, which is how DevTriage reads them. Do not add a secrets file or credential values to Git. The root `requirements.txt` and `.streamlit/config.toml` are used by the deployment; the latter retains the 1 MB per-file Streamlit upload ceiling.
 
 ## Project structure
 
 ```text
 DevTriage/
+├── .devcontainer/
+│   └── devcontainer.json       # Python 3.11 development container
+├── .streamlit/
+│   └── config.toml             # Dark theme and 1 MB upload ceiling
 ├── ai/
-│   ├── config.py             # Gemini and environment configuration
-│   ├── engine.py             # Classification, context collection, filtering, orchestration
-│   ├── models.py             # Validated diagnosis request and response models
-│   ├── source_context.py     # In-memory source validation and redaction
-│   └── providers/
-│       ├── base.py           # Provider interface
-│       └── gemini.py         # Gemini SDK adapter
-├── core/
-│   ├── analyzer.py           # Deterministic recommendations
-│   ├── diagnostics.py        # Findings from scanner results
-│   └── scanner.py            # Developer tool detection
-├── database/
-│   └── db.py                 # SQLite scan-history persistence
-├── tests/                    # Offline model, engine, UI, provider, and upload tests
-├── app.py                    # Streamlit dashboard
-└── requirements.txt          # Runtime dependencies
+│   ├── config.py               # Gemini and environment configuration
+│   ├── engine.py               # Classification and diagnosis orchestration
+│   ├── models.py               # Validated diagnosis request/response models
+│   ├── source_context.py       # In-memory source validation and redaction
+│   ├── usage_limiter.py        # Upstash-backed public request admission
+│   └── providers/              # Provider interface and Gemini adapter
+├── core/                       # Retained scanner and deterministic analysis
+├── database/                   # Retained SQLite scan-history implementation
+├── tests/                      # Offline model, engine, UI, provider, upload, limiter tests
+├── app.py                      # Public Streamlit diagnosis dashboard
+└── requirements.txt            # Runtime dependencies
 ```
 
-## Testing
+## Tests
 
-Install pytest into the active virtual environment. It is a development dependency and is not included in `requirements.txt`:
+Install pytest in the active environment:
 
 ```powershell
 python -m pip install pytest
@@ -211,53 +199,47 @@ python -m pytest tests -v
 python -m compileall -q app.py core ai database tests
 ```
 
-The tests use mocked providers and offline in-memory upload objects. They cover configuration, Pydantic models, diagnosis orchestration and filtering, Streamlit dashboard behavior, Gemini provider handling, and source upload validation. The Gemini tests do not make live API requests.
+The tests mock diagnosis providers and Redis REST responses and use in-memory upload objects. They cover configuration, models, engine behavior, dashboard state and rendering, Gemini provider handling, upload validation/redaction, and usage admission. Tests do not make live Gemini or Redis requests.
 
 ## Troubleshooting
 
-### Gemini reports a missing or invalid API key
+### Diagnosis is unavailable
 
-Create or select a Gemini API key in Google AI Studio and set `GEMINI_API_KEY` in the root `.env` file. A process environment variable with the same name overrides `.env`; use `Test-Path Env:GEMINI_API_KEY` to check whether one is set without printing its value. Authentication failures can also mean the selected credential is not valid for the Gemini Developer API.
+Check that `GEMINI_API_KEY` is available from the process environment, local `.env`, or Cloud Secrets. Check that both Upstash variables are available in the process environment or Cloud Secrets; the local app does not load them from `.env`. Do not print their values. The public app fails closed if Redis usage protection cannot be checked.
 
-### Gemini returns a 404 or model-not-found error
+### Daily capacity reached or diagnosis is busy
 
-The model name is passed from `GEMINI_MODEL` directly to the SDK. Check that the configured model is available to the Google API project and credential in use. Check whether `GOOGLE_GEMINI_BASE_URL` is set; a custom endpoint or BYOM gateway may not recognize the configured model. Unset it in the launching process to use the SDK's default Gemini Developer API route, then restart the app.
+The daily limit is 50 admitted attempts per UTC day, with two concurrent attempts allowed. Wait until capacity is available or the next UTC day. Provider failures and timeouts still count after admission; there are no automatic Gemini retries.
 
-### Gemini returns a 503
+### Gemini reports authentication, model, or endpoint errors
 
-A 503 is a server-side availability error and may be temporary. DevTriage does not automatically retry requests; retry manually after a short delay. The dashboard may show a generic failure message because provider errors are sanitized.
-
-### Gemini reports a rate limit
-
-The provider returns a safe rate-limit message for recognized 429 responses. Check the API project's quota and retry later. DevTriage does not automatically retry.
+Confirm the owner’s configured credential and that the selected model is accessible to its Google API project. The default is `gemini-3.5-flash-lite`, and `GEMINI_MODEL` is passed to the SDK. Check that `GOOGLE_GEMINI_BASE_URL` is not set unintentionally. Provider error details are sanitized in the dashboard.
 
 ### A source file is skipped
 
-Check its extension, UTF-8 encoding, content, sensitive filename, and the 50 KB per-file / 100 KB total limits. Unsupported extensions are skipped instead of being treated as text.
-
-### PowerShell blocks virtual-environment activation
-
-Use the current-process-only activation policy command in the Installation section, or run commands through `\.venv\Scripts\python.exe` without activating the environment. Avoid changing the machine-wide execution policy for this project.
+Check the extension, sensitive filename, UTF-8 encoding, whether the file is empty/binary, and the five-file / 50 KB per-file / 100 KB total application limits. The Streamlit server also enforces a 1 MB per-file ceiling.
 
 ### Streamlit does not start
 
-Confirm the virtual environment is active and dependencies installed. Run `python -m streamlit run app.py` from the repository root. If the default port is occupied, use `--server.port 8502`. Review the terminal for import or configuration errors; do not include API keys when sharing logs.
+Run `python -m streamlit run app.py` from the repository root and inspect terminal errors without sharing credentials. If port 8501 is occupied, use `--server.port 8502`.
 
 ## Current limitations
 
-- Gemini is the only implemented AI provider.
-- Deterministic error classification focuses on common Python, JavaScript/Node.js, and C++ signatures. Other errors can be submitted, but may receive an unknown classification.
-- Language-aware tool filtering uses known tool groups and text/source keyword signals. Unknown classifications keep all scanned tools in context; new scanner tools require relevance mapping to be filtered by language.
-- Source-location references depend on information explicitly present in the supplied error or source. DevTriage does not guarantee exact line localization.
-- Secret redaction is heuristic and cannot guarantee that all credentials are removed.
-- Environment scans are stored locally; diagnosis requests and results are not persisted in the scan-history database.
+- Gemini is the only implemented provider.
+- Deterministic classification focuses on common Python, JavaScript/Node.js, and C++ signatures; other errors may remain unclassified.
+- The public diagnosis path intentionally excludes host environment scans. It cannot inspect a visitor’s computer or provide personal tool inventory.
+- Scanner, analyzer, diagnostics, and local SQLite history remain in the repository but are not exposed by the current public dashboard.
+- Source redaction is heuristic and cannot guarantee that all credentials are removed.
+- Exact source locations depend on information in submitted error/source context; DevTriage does not guarantee line-level localization.
+- The session cooldown is not an identity-based user limit. The Redis daily cap and concurrency limit are global to the configured database.
+- Community Cloud local filesystem data is not durable; local SQLite should not be treated as persistent hosted storage.
 
 ## Roadmap
 
-The following are possible future improvements, not implemented features or committed release milestones:
+These are possible future improvements, not implemented features or committed release milestones:
 
-- Add a development dependency manifest for pytest and other tooling.
-- Expand deterministic classification and tool relevance mappings for additional languages and toolchains.
-- Add more provider adapters behind the existing provider interface.
-- Improve source-aware evidence and code-location reporting without executing uploaded code.
-- Add automated CI checks for tests, compilation, and documentation consistency.
+- Reintroduce environment scanning as a clearly separate local workflow that never implies it can inspect a hosted visitor’s machine.
+- Expand deterministic classification and relevance mappings for more languages and toolchains.
+- Add provider adapters behind the existing provider interface.
+- Improve evidence/source-location reporting without executing uploaded code.
+- Add CI checks for tests, compilation, and documentation consistency.
