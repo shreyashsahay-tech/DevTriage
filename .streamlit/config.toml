@@ -1,2 +1,16 @@
 [server]
 maxUploadSize = 1
+
+[theme]
+base = "dark"
+primaryColor = "#5d7b1f"
+backgroundColor = "#0c0f12"
+secondaryBackgroundColor = "#141a1e"
+textColor = "#e7e9ec"
+borderColor = "#29343a"
+font = "sans-serif"
+headingFont = "sans-serif"
+codeFont = "monospace"
+baseRadius = "0.5rem"
+showWidgetBorder = true
+showSidebarBorder = true

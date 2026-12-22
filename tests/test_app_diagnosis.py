@@ -61,9 +61,9 @@ class AppDiagnosisTests(unittest.TestCase):
         self.app.button[0].click().run()
         self.engine.diagnose.assert_called_once_with("ModuleNotFoundError: demo", include_environment=False)
         rendered = "\n".join(str(item.value) for item in chain(
-            self.app.markdown, self.app.caption
+            self.app.markdown, self.app.caption, self.app.success
         ))
-        self.assertIn("Diagnosis Overview", rendered)
+        self.assertIn("Diagnosis ready", rendered)
         self.assertIn("Dependency unavailable", rendered)
         self.assertIn("Import failed", rendered)
         self.assertIn("finding-1", rendered)
