@@ -474,6 +474,26 @@ class DiagnosisEngineTests(unittest.TestCase):
         self.assertIsNone(provider.request)
         limiter.release.assert_not_called()
 
+    def test_hourly_admission_rejection_is_unavailable_without_provider_or_release(self) -> None:
+        from ai.usage_limiter import UsageRejected
+
+        provider = CapturingProvider()
+        limiter = Mock()
+        limiter.acquire.side_effect = UsageRejected(
+            "Hourly diagnosis capacity has been reached. Please try again later."
+        )
+        result = DiagnosisEngine(
+            config=AIConfig(gemini_api_key="test-key"), provider=provider, usage_limiter=limiter
+        ).diagnose("Example error", include_environment=False)
+
+        self.assertEqual(result.status, DiagnosisStatus.UNAVAILABLE)
+        self.assertEqual(
+            result.error_message,
+            "Hourly diagnosis capacity has been reached. Please try again later.",
+        )
+        self.assertIsNone(provider.request)
+        limiter.release.assert_not_called()
+
     def test_release_failure_does_not_expose_sensitive_data(self) -> None:
         provider = CapturingProvider()
         limiter = Mock()

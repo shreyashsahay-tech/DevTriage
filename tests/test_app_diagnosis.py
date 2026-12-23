@@ -243,6 +243,20 @@ class AppDiagnosisTests(unittest.TestCase):
         self.assertIn("GEMINI_API_KEY", rendered)
         self.assertIn("Add GEMINI_API_KEY to your .env file", rendered)
 
+    def test_hourly_capacity_result_displays_safe_usage_limit_warning(self) -> None:
+        message = "Hourly diagnosis capacity has been reached. Please try again later."
+        self.engine.diagnose.return_value = DiagnosisResult(
+            status=DiagnosisStatus.UNAVAILABLE,
+            summary=message,
+            error_message=message,
+        )
+        self.app.text_area[0].set_value("Some error")
+        self.app.button[0].click().run()
+        warnings = [item for item in self.app.warning if message in str(item.value)]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0].proto.title, "Usage limit reached")
+        self.assertFalse(self.app.exception)
+
 
 if __name__ == "__main__":
     unittest.main()

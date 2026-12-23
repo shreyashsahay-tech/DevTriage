@@ -103,12 +103,13 @@ Never commit `.env`, keys, Redis URLs, or tokens. Do not paste credential values
 The public workflow uses these defaults:
 
 - 10-second cooldown per Streamlit session.
+- 10 admitted provider attempts per rolling 60-minute window.
 - 50 admitted provider attempts per UTC day.
 - At most two concurrent provider attempts.
 
-Admission is checked atomically in Redis immediately before provider execution. Blank or oversized input and requests rejected by cooldown or global admission do not consume provider quota. Once admitted, an attempt counts even if Gemini later fails or times out. Concurrency leases are released after provider execution and expire automatically if a request is abandoned. If Redis is not configured or unavailable, diagnosis fails closed and Gemini is not called.
+Admission is checked atomically in Redis immediately before provider execution. The rolling-hour, daily, and concurrency checks and their corresponding updates run in one Redis Lua admission operation; the rolling-hour boundary removes attempts at or before `now - 3600` seconds. Blank or oversized input and requests rejected by cooldown or global admission do not consume provider quota. Once admitted, an attempt counts toward both the rolling-hour and daily limits even if Gemini later fails or times out. Releasing a concurrency lease after execution does not remove the attempt from rolling-hour history or refund daily quota; concurrency leases also expire automatically if a request is abandoned. If Redis is not configured or unavailable, diagnosis fails closed and Gemini is not called.
 
-The per-session cooldown is a usability measure, not the global limit; starting another session does not reset the Redis-backed global daily cap.
+The per-session cooldown is a usability measure, not the global limit; starting another session does not reset the Redis-backed global rolling-hour or daily caps.
 
 ## Run DevTriage
 
@@ -207,9 +208,9 @@ The tests mock diagnosis providers and Redis REST responses and use in-memory up
 
 Check that `GEMINI_API_KEY` is available from the process environment, local `.env`, or Cloud Secrets. Check that both Upstash variables are available in the process environment or Cloud Secrets; the local app does not load them from `.env`. Do not print their values. The public app fails closed if Redis usage protection cannot be checked.
 
-### Daily capacity reached or diagnosis is busy
+### Usage capacity reached or diagnosis is busy
 
-The daily limit is 50 admitted attempts per UTC day, with two concurrent attempts allowed. Wait until capacity is available or the next UTC day. Provider failures and timeouts still count after admission; there are no automatic Gemini retries.
+The global limits are 10 admitted attempts per rolling 60-minute window and 50 admitted attempts per UTC day, with two concurrent attempts allowed. Wait for older attempts to leave the rolling window, capacity to become available, or the next UTC day. Provider failures and timeouts still count after admission, and releasing a concurrency lease does not refund rolling-hour or daily usage; there are no automatic Gemini retries.
 
 ### Gemini reports authentication, model, or endpoint errors
 
@@ -231,7 +232,7 @@ Run `python -m streamlit run app.py` from the repository root and inspect termin
 - Scanner, analyzer, diagnostics, and local SQLite history remain in the repository but are not exposed by the current public dashboard.
 - Error-text and source redaction is heuristic and cannot guarantee that all credentials are removed.
 - Exact source locations depend on information in submitted error/source context; DevTriage does not guarantee line-level localization.
-- The session cooldown is not an identity-based user limit. The Redis daily cap and concurrency limit are global to the configured database.
+- The session cooldown is not an identity-based user limit. The Redis rolling-hour, daily, and concurrency limits are global to the configured database.
 - Community Cloud local filesystem data is not durable; local SQLite should not be treated as persistent hosted storage.
 
 ## Roadmap
