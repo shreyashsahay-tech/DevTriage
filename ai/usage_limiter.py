@@ -6,6 +6,7 @@ import os
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 import requests
 
@@ -44,6 +45,35 @@ return {1, lease}
 _RELEASE_SCRIPT = "return redis.call('ZREM', KEYS[1], ARGV[1])"
 
 
+def validate_upstash_url(rest_url: str | None) -> str:
+    """Validate a configured Upstash REST URL; blank values stay unconfigured."""
+    if rest_url is None:
+        return ""
+    if not isinstance(rest_url, str):
+        raise ValueError("Upstash Redis REST URL must be a string.")
+    candidate = rest_url.strip()
+    if not candidate:
+        return ""
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in candidate):
+        raise ValueError("Upstash Redis REST URL contains invalid whitespace or control characters.")
+    if "\\" in candidate:
+        raise ValueError("Upstash Redis REST URL is malformed.")
+    try:
+        parsed = urlsplit(candidate)
+        parsed.port
+    except ValueError:
+        raise ValueError("Upstash Redis REST URL is malformed.") from None
+    if parsed.scheme.lower() != "https":
+        raise ValueError("Upstash Redis REST URL must use HTTPS.")
+    if not parsed.hostname:
+        raise ValueError("Upstash Redis REST URL must include a hostname.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Upstash Redis REST URL must not include credentials.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Upstash Redis REST URL must not include a query or fragment.")
+    return candidate.rstrip("/")
+
+
 class RedisUsageLimiter:
     """Use Upstash Redis REST EVAL for atomic daily and concurrency admission."""
 
@@ -58,7 +88,7 @@ class RedisUsageLimiter:
         request_timeout: float = 5.0,
         post=requests.post,
     ) -> None:
-        self._url = (rest_url or "").rstrip("/")
+        self._url = validate_upstash_url(rest_url)
         self._token = token or ""
         self.daily_limit = daily_limit
         self.max_concurrent = max_concurrent

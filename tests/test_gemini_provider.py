@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from importlib.metadata import version
+import os
 import sys
 import types as py_types
 import unittest
@@ -15,7 +16,11 @@ from google.genai import types as genai_types
 from ai.config import AIConfig
 from ai.models import DiagnosisRequest, DiagnosisResult, DiagnosisStatus, SourceFileContext
 from ai.providers.base import DiagnosisProvider
-from ai.providers.gemini import GeminiDiagnosisProvider
+from ai.providers.gemini import (
+    GEMINI_API_BASE_URL,
+    GeminiDiagnosisProvider,
+    validate_gemini_base_url,
+)
 
 
 class GeminiProviderTests(unittest.TestCase):
@@ -49,6 +54,64 @@ class GeminiProviderTests(unittest.TestCase):
         self.client.models.generate_content.return_value = response
         with patch.dict(sys.modules, self.modules):
             return GeminiDiagnosisProvider(self.config, self.client).diagnose(self.request)
+
+    def test_gemini_endpoint_accepts_only_official_https_endpoint(self) -> None:
+        self.assertEqual(validate_gemini_base_url(GEMINI_API_BASE_URL), GEMINI_API_BASE_URL)
+        self.assertEqual(
+            validate_gemini_base_url("https://generativelanguage.googleapis.com"),
+            GEMINI_API_BASE_URL,
+        )
+        for endpoint in (
+            "http://generativelanguage.googleapis.com/",
+            "https://evil.example/",
+            "https://generativelanguage.googleapis.com.evil.example/",
+            "https://generativelanguage.googleapis.com@evil.example/",
+            "https://user:pass@generativelanguage.googleapis.com/",
+            "https://generativelanguage.googleapis.com:8443/",
+            "https://generativelanguage.googleapis.com/v1beta",
+            "https://generativelanguage.googleapis.com/?key=secret",
+            "generativelanguage.googleapis.com",
+            "not a url",
+            "",
+        ):
+            with self.subTest(endpoint=endpoint), self.assertRaises(ValueError) as caught:
+                validate_gemini_base_url(endpoint)
+            self.assertNotIn("pass", str(caught.exception))
+
+    def test_official_endpoint_is_explicitly_configured_and_ignores_environment_override(self) -> None:
+        fake_client = Mock()
+        genai_pkg = self.modules["google.genai"]
+        genai_pkg.Client = Mock(return_value=fake_client)
+        provider = GeminiDiagnosisProvider(self.config)
+        with patch.dict(sys.modules, self.modules), patch.dict(
+            os.environ,
+            {
+                "GOOGLE_GEMINI_BASE_URL": "http://insecure.example/v1beta",
+                "GOOGLE_GENAI_USE_VERTEXAI": "true",
+            },
+        ):
+            client = provider._create_client(self.modules["google.genai.types"])
+
+        self.assertIs(client, fake_client)
+        call_kwargs = genai_pkg.Client.call_args.kwargs
+        self.assertEqual(call_kwargs["api_key"], self.config.gemini_api_key.get_secret_value())
+        self.assertEqual(call_kwargs["http_options"]["base_url"], GEMINI_API_BASE_URL)
+        self.assertEqual(call_kwargs["http_options"]["timeout"], 12000)
+        self.assertIs(call_kwargs["vertexai"], False)
+
+    def test_installed_sdk_client_uses_official_endpoint_despite_environment_override(self) -> None:
+        provider = GeminiDiagnosisProvider(self.config)
+        with patch.dict(
+            os.environ,
+            {
+                "GOOGLE_GEMINI_BASE_URL": "http://insecure.example",
+                "GOOGLE_GENAI_USE_VERTEXAI": "true",
+            },
+        ):
+            client = provider._create_client(genai_types)
+
+        self.assertEqual(client._api_client._http_options.base_url, GEMINI_API_BASE_URL)
+        self.assertIs(client._api_client.vertexai, False)
 
     def test_provider_implements_contract_and_validates_success(self) -> None:
         self.assertIsInstance(GeminiDiagnosisProvider(self.config, self.client), DiagnosisProvider)

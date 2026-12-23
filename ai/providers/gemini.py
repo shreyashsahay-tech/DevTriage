@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
@@ -14,6 +15,36 @@ from ai.models import DiagnosisRequest, DiagnosisResult, DiagnosisStatus
 from ai.providers.base import DiagnosisProvider
 
 logger = logging.getLogger(__name__)
+
+GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/"
+_GEMINI_API_HOSTNAME = "generativelanguage.googleapis.com"
+
+
+def validate_gemini_base_url(base_url: str) -> str:
+    """Validate an explicit Gemini endpoint and return the canonical base URL."""
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("Gemini API base URL must be a non-empty string.")
+    candidate = base_url.strip()
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in candidate):
+        raise ValueError("Gemini API base URL contains invalid whitespace or control characters.")
+    try:
+        parsed = urlsplit(candidate)
+        port = parsed.port
+    except ValueError:
+        raise ValueError("Gemini API base URL is malformed.") from None
+    if parsed.scheme.lower() != "https":
+        raise ValueError("Gemini API base URL must use HTTPS.")
+    if parsed.hostname != _GEMINI_API_HOSTNAME:
+        raise ValueError("Gemini API base URL must target the official Gemini API host.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Gemini API base URL must not include credentials.")
+    if port is not None and port != 443:
+        raise ValueError("Gemini API base URL must use the default HTTPS port.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Gemini API base URL must not include a query or fragment.")
+    if parsed.path not in ("", "/"):
+        raise ValueError("Gemini API base URL must not include a path.")
+    return f"https://{_GEMINI_API_HOSTNAME}/"
 
 
 SYSTEM_INSTRUCTION = """You are a careful developer-environment diagnosis assistant.
@@ -99,12 +130,17 @@ class GeminiDiagnosisProvider(DiagnosisProvider):
             return result
 
     def _create_client(self, types: Any) -> Any:
-        """Create an SDK client without retaining or displaying the credential."""
+        """Create an SDK client on the official HTTPS endpoint without exposing the credential."""
         from google import genai
 
+        base_url = validate_gemini_base_url(GEMINI_API_BASE_URL)
         return genai.Client(
             api_key=self.config.gemini_api_key.get_secret_value(),
-            http_options=types.HttpOptions(timeout=int(self.config.timeout_seconds * 1000)),
+            http_options=types.HttpOptions(
+                base_url=base_url,
+                timeout=int(self.config.timeout_seconds * 1000),
+            ),
+            vertexai=False,
         )
 
     @staticmethod

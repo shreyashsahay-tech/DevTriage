@@ -27,6 +27,51 @@ class UsageLimiterTests(unittest.TestCase):
     def make_limiter(self, post):
         return RedisUsageLimiter("https://redis.example", "private-token", post=post)
 
+    def test_https_upstash_endpoint_is_accepted(self):
+        post = Mock(return_value=Response([1, "lease-1"]))
+        limiter = self.make_limiter(post)
+        with patch("ai.usage_limiter.uuid.uuid4") as uuid4:
+            uuid4.return_value.hex = "lease-1"
+            lease = limiter.acquire()
+        self.assertEqual(lease.lease_id, "lease-1")
+        self.assertEqual(post.call_args.args[0], "https://redis.example")
+
+    def test_trailing_slash_is_normalized_for_https_endpoint(self):
+        post = Mock(return_value=Response([1, "lease-1"]))
+        limiter = RedisUsageLimiter("https://redis.example/", "private-token", post=post)
+        with patch("ai.usage_limiter.uuid.uuid4") as uuid4:
+            uuid4.return_value.hex = "lease-1"
+            limiter.acquire(now=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc))
+        self.assertEqual(post.call_args.args[0], "https://redis.example")
+
+    def test_insecure_or_malformed_upstash_urls_are_rejected(self):
+        endpoints = (
+            "http://redis.example",
+            "https://",
+            "https:///missing-host",
+            "redis.example",
+            "not a url",
+            "https://redis.example:notaport",
+            "https://redis.example\\@evil.example",
+            "https://user:pass@redis.example",
+            "https://user@redis.example",
+            "https://:pass@redis.example",
+            "https://redis.example/?token=leak",
+            "https://redis.example/#fragment",
+            "ftp://redis.example",
+            123,
+        )
+        for endpoint in endpoints:
+            with self.subTest(endpoint=endpoint), self.assertRaises(ValueError) as caught:
+                RedisUsageLimiter(endpoint, "private-token")
+            self.assertNotIn("private-token", str(caught.exception))
+            self.assertNotIn("pass", str(caught.exception))
+
+    def test_unconfigured_url_still_fails_closed(self):
+        for endpoint in (None, "", "   "):
+            with self.subTest(endpoint=endpoint), self.assertRaises(UsageProtectionUnavailable):
+                RedisUsageLimiter(endpoint, "private-token").acquire()
+
     def test_atomic_admission_counts_and_returns_lease(self):
         post = Mock(return_value=Response([1, "lease-1"]))
         limiter = self.make_limiter(post)
