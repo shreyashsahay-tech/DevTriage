@@ -9,6 +9,27 @@ venv/
 
 # Environment secrets
 .env
+.env.*
+!.env.example
+!.env.sample
+
+# Streamlit secrets
+.streamlit/secrets.toml
+.streamlit/secrets.*
+
+# Credential and private-key files
+.netrc
+.npmrc
+.pypirc
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+service-account.json
+
+# Test cache
+.pytest_cache/
 
 # IDE
 .vscode/

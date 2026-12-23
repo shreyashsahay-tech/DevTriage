@@ -13,6 +13,7 @@ from ai.config import AIConfig
 from ai.models import DiagnosisRequest, DiagnosisResult, DiagnosisStatus, EvidenceItem, SourceFileContext
 from ai.providers.base import DiagnosisProvider
 from ai.providers.gemini import GeminiDiagnosisProvider
+from ai.source_context import redact_secrets
 from ai.usage_limiter import RedisUsageLimiter, UsageProtectionUnavailable, UsageRejected
 from core.analyzer import analyze_diagnostics
 from core.diagnostics import DiagnosticsEngine
@@ -87,6 +88,7 @@ class DiagnosisEngine:
 
         cleaned_error = error_text.strip()
         classification = classify_error(cleaned_error)
+        redacted_error = redact_secrets(cleaned_error)
         try:
             if include_environment:
                 tools = scan_results if scan_results is not None else self._scanner()
@@ -116,7 +118,7 @@ class DiagnosisEngine:
                     "recommendations": [],
                 }
             request = DiagnosisRequest(
-                error_text=cleaned_error,
+                error_text=redacted_error,
                 environment_context={
                     **({
                         "operating_system": platform.system(),

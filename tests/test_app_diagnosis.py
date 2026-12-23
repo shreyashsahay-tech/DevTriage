@@ -173,6 +173,23 @@ class AppDiagnosisTests(unittest.TestCase):
         self.assertIsNone(self.app.session_state["diagnosis_result"])
         self.assertNotIn("A likely missing dependency", "\n".join(item.value for item in self.app.markdown))
 
+    def test_privacy_notice_is_visible_without_uploads(self) -> None:
+        rendered = "\n".join(str(item.value) for item in self.app.caption)
+        self.assertIn("Privacy:", rendered)
+        self.assertIn("Error text and any accepted source files are sent to Google Gemini", rendered)
+        self.assertIn("only when you diagnose", rendered)
+        self.assertIn("best-effort", rendered)
+        self.assertIn("do not paste credentials", rendered)
+        self.assertEqual(rendered.count("Privacy:"), 1)
+
+    def test_privacy_notice_remains_accurate_with_uploaded_source(self) -> None:
+        self.app.file_uploader[0].upload("main.py", b"value = 1").run()
+        rendered = "\n".join(str(item.value) for item in self.app.caption)
+        self.assertIn("Privacy:", rendered)
+        self.assertIn("Error text and any accepted source files are sent to Google Gemini", rendered)
+        self.assertIn("do not paste credentials", rendered)
+        self.assertEqual(rendered.count("Privacy:"), 1)
+
     def test_unavailable_result_displays_key_setup_hint(self) -> None:
         self.engine.diagnose.return_value = DiagnosisResult(
             status=DiagnosisStatus.UNAVAILABLE,

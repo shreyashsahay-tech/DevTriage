@@ -10,6 +10,7 @@ from ai.source_context import (
     MAX_SOURCE_FILE_BYTES,
     MAX_TOTAL_SOURCE_BYTES,
     prepare_source_files,
+    redact_secrets,
 )
 
 
@@ -135,6 +136,107 @@ class SourceContextUploadTests(unittest.TestCase):
         for secret in ("first-secret", "second-secret", "third-secret"):
             self.assertNotIn(secret, accepted[0].content)
         self.assertEqual(accepted[0].content.count("[REDACTED]"), 3)
+
+    def test_authorization_headers_and_standalone_bearer_are_redacted(self) -> None:
+        cases = (
+            ("Authorization: Bearer bearer-secret-value", "Authorization: Bearer [REDACTED]"),
+            ("Authorization: Basic dXNlcjpwYXNz", "Authorization: Basic [REDACTED]"),
+            ("Proxy-Authorization: Token proxy-secret-value", "Proxy-Authorization: Token [REDACTED]"),
+            ("Bearer standalone-secret-value", "Bearer [REDACTED_TOKEN]"),
+        )
+        for original, expected in cases:
+            with self.subTest(original=original):
+                self.assertEqual(redact_secrets(original), expected)
+
+    def test_database_url_credentials_are_redacted_while_preserving_context(self) -> None:
+        cases = (
+            (
+                "DATABASE_URL=postgresql://user:db-secret@db.example:5432/app",
+                "DATABASE_URL=postgresql://user:[REDACTED]@db.example:5432/app",
+            ),
+            (
+                "REDIS_URL=redis://:redis-secret@redis.example:6379/0",
+                "REDIS_URL=redis://:[REDACTED]@redis.example:6379/0",
+            ),
+            (
+                "mongodb+srv://alice:mongo-secret@cluster.example/app",
+                "mongodb+srv://alice:[REDACTED]@cluster.example/app",
+            ),
+        )
+        for original, expected in cases:
+            with self.subTest(original=original):
+                self.assertEqual(redact_secrets(original), expected)
+
+    def test_json_quoted_sensitive_keys_are_redacted(self) -> None:
+        original = (
+            '{"api_key": "json-key-secret", "password": "json-password-secret", '
+            '"private_key": "-----BEGIN PRIVATE KEY-----\\nMIIEsecret\\n-----END PRIVATE KEY-----"}'
+        )
+        redacted = redact_secrets(original)
+        for secret in ("json-key-secret", "json-password-secret", "MIIEsecret"):
+            self.assertNotIn(secret, redacted)
+        self.assertIn('"api_key": "[REDACTED]"', redacted)
+        self.assertIn('"password": "[REDACTED]"', redacted)
+        self.assertIn('"private_key": "[REDACTED]"', redacted)
+
+    def test_multiline_pem_private_key_is_redacted_and_line_count_is_preserved(self) -> None:
+        original = (
+            "before\n"
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            "MIIEowIBAAKCAQEAsecretmaterial\n"
+            "-----END RSA PRIVATE KEY-----\n"
+            "after"
+        )
+        redacted = redact_secrets(original)
+        self.assertNotIn("BEGIN RSA PRIVATE KEY", redacted)
+        self.assertNotIn("MIIEowIBAAKCAQEAsecretmaterial", redacted)
+        self.assertIn("[REDACTED_PRIVATE_KEY]", redacted)
+        self.assertEqual(len(redacted.splitlines()), len(original.splitlines()))
+        self.assertEqual(redacted.splitlines()[0], "before")
+        self.assertEqual(redacted.splitlines()[-1], "after")
+
+    def test_common_provider_tokens_are_redacted(self) -> None:
+        cases = (
+            ("sk-proj-" + "a" * 24, "[REDACTED_KEY]"),
+            ("sk_live_" + "b" * 24, "[REDACTED_KEY]"),
+            ("xoxb-" + "1234567890" * 3, "[REDACTED_TOKEN]"),
+            ("ASIA" + "ABCDEFGHIJKLMNOP", "[REDACTED_KEY]"),
+        )
+        for token, expected in cases:
+            with self.subTest(prefix=token[:6]):
+                self.assertEqual(redact_secrets(f"token is {token}"), f"token is {expected}")
+
+    def test_traceback_structure_and_diagnostic_prose_are_preserved(self) -> None:
+        original = (
+            "Traceback (most recent call last):\n"
+            '  File "main.py", line 12, in <module>\n'
+            '    db_password = "trace-secret"\n'
+            "    headers = {'Authorization': 'Bearer trace-bearer'}\n"
+            "ValueError: password: must be at least 8 chars"
+        )
+        redacted = redact_secrets(original)
+        self.assertNotIn("trace-secret", redacted)
+        self.assertNotIn("trace-bearer", redacted)
+        self.assertEqual(len(redacted.splitlines()), len(original.splitlines()))
+        self.assertIn("Traceback (most recent call last):", redacted)
+        self.assertIn('  File "main.py", line 12, in <module>', redacted)
+        self.assertIn("ValueError: password: must be at least 8 chars", redacted)
+
+    def test_redaction_after_length_changing_secret_preserves_diagnostic_prose(self) -> None:
+        original = (
+            "-----BEGIN PRIVATE KEY-----\n"
+            "MIIEowIBAAKCAQEAsecretmaterial\n"
+            "-----END PRIVATE KEY-----\n"
+            "ValueError: password: must be at least 8 chars"
+        )
+        redacted = redact_secrets(original)
+        self.assertNotIn("MIIEowIBAAKCAQEAsecretmaterial", redacted)
+        self.assertIn("[REDACTED_PRIVATE_KEY]", redacted)
+        self.assertIn("ValueError: password: must be at least 8 chars", redacted)
+
+    def test_harmless_identifiers_are_not_redacted_by_shared_redactor(self) -> None:
+        original = "API_KEY_NAME='keep-this'\nSECRET_KEY_NAME = \"also-keep-this\""
+        self.assertEqual(redact_secrets(original), original)
 
     def test_no_source_content_is_logged_or_in_feedback(self) -> None:
         secret = "unique-sensitive-source-value-9812"

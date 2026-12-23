@@ -74,6 +74,10 @@ with st.container(border=True):
         key="diagnosis_error_input",
         label_visibility="collapsed",
     )
+    st.caption(
+        "Privacy: Error text and any accepted source files are sent to Google Gemini "
+        "only when you diagnose. Secret redaction is best-effort — do not paste credentials."
+    )
     with st.expander("Add source files (optional)", expanded=False):
         st.caption("Python, JavaScript/TypeScript, Java, C/C++, C#, Go, Rust, Ruby, PHP, Swift, Kotlin, Shell, SQL, HTML, and CSS.")
         st.caption("Up to 5 files · 50 KB each · 100 KB total. UTF-8 text only.")
@@ -91,9 +95,6 @@ for message in source_feedback:
         st.success(message, title="Source file accepted")
     else:
         st.warning(message, title="Source file skipped")
-if source_files:
-    st.caption("Privacy: accepted source code is sent to the configured AI provider only when you diagnose.")
-
 # Keep only a fingerprint in session state; source text stays in this rerun's memory.
 source_digest = hashlib.sha256()
 for source_file in source_files:

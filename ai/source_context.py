@@ -27,16 +27,32 @@ _SENSITIVE_NAMES = {
     "service-account.json", "google-credentials.json", "id_rsa", "id_ed25519",
 }
 _SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore")
+_AUTH_HEADER = re.compile(
+    r"(?im)(?P<name>\b(?:proxy-)?authorization\s*[:=]\s*)"
+    r"(?:(?P<scheme>bearer|basic|token)\s+)?"
+    r"(?P<credential>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;\r\n]+)"
+)
+_PEM_PRIVATE_KEY = re.compile(
+    r"-----BEGIN (?P<label>[A-Z0-9 ]*PRIVATE KEY)-----[\s\S]*?-----END (?P=label)-----"
+)
+_URL_CREDENTIALS = re.compile(
+    r"(?i)(?P<scheme>\b[a-z][a-z0-9+.-]*://)(?P<username>[^\s/@:]*):"
+    r"(?P<password>[^\s/@]*)@(?P<rest>[^\s/@]+)"
+)
 _SECRET_ASSIGNMENT = re.compile(
     r"(?im)(?P<name>\b(?:[A-Za-z_][A-Za-z0-9_]*_)?(?:secret[_-]?access[_-]?key|"
     r"secret[_-]?key|access[_-]?key|api[_-]?key|client[_-]?secret|private[_-]?key|"
-    r"password|passwd|credential|authorization|token|secret))"
+    r"password|passwd|credential|token|secret)\b[\"']?)"
     r"(?P<assignment>\s*[:=]\s*)(?:(?P<quote>['\"])[^\r\n]*?(?P=quote)|[^\s#;,\r\n]+)"
 )
 _SECRET_PATTERNS = (
     (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED_KEY]"),
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED_TOKEN]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"\bASIA[0-9A-Z]{16}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED_TOKEN]"),
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*"), "Bearer [REDACTED_TOKEN]"),
 )
 
@@ -59,14 +75,40 @@ def _is_sensitive_filename(filename: str) -> bool:
 
 
 def redact_secrets(content: str) -> str:
-    """Redact common credential assignments and recognizable token formats."""
+    """Best-effort, heuristic redaction of common credential patterns.
+
+    This is deterministic and side-effect-free, but it cannot detect every
+    secret format. Unrecognized or encoded credentials may remain.
+    """
+
+    def redact_auth_header(match: re.Match[str]) -> str:
+        credential = match.group("credential")
+        quote = ""
+        if len(credential) >= 2 and credential[0] in ("'", '"') and credential[-1] == credential[0]:
+            quote = credential[0]
+        scheme = match.group("scheme")
+        prefix = f"{match.group('name')}{scheme} " if scheme else match.group("name")
+        return f"{prefix}{quote}[REDACTED]{quote}"
+
+    def redact_pem(match: re.Match[str]) -> str:
+        return "[REDACTED_PRIVATE_KEY]" + "\n" * match.group(0).count("\n")
+
+    def redact_url_credentials(match: re.Match[str]) -> str:
+        return f"{match.group('scheme')}{match.group('username')}:[REDACTED]@{match.group('rest')}"
 
     def redact_assignment(match: re.Match[str]) -> str:
+        if match.group("quote") is None and ":" in match.group("assignment"):
+            following = match.string[match.end():]
+            if re.match(r"[ \t]+[^\s#;,]", following):
+                return match.group(0)
         quote = match.group("quote")
         replacement = f"{quote}[REDACTED]{quote}" if quote else "[REDACTED]"
         return f"{match.group('name')}{match.group('assignment')}{replacement}"
 
-    redacted = _SECRET_ASSIGNMENT.sub(redact_assignment, content)
+    redacted = _AUTH_HEADER.sub(redact_auth_header, content)
+    redacted = _PEM_PRIVATE_KEY.sub(redact_pem, redacted)
+    redacted = _URL_CREDENTIALS.sub(redact_url_credentials, redacted)
+    redacted = _SECRET_ASSIGNMENT.sub(redact_assignment, redacted)
     for pattern, replacement in _SECRET_PATTERNS:
         redacted = pattern.sub(replacement, redacted)
     return redacted

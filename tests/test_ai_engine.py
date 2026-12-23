@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import unittest
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from ai.config import AIConfig
 from ai.engine import DiagnosisEngine, MAX_ERROR_LENGTH, MISSING_GEMINI_KEY_MESSAGE, classify_error
@@ -72,6 +73,49 @@ class DiagnosisEngineTests(unittest.TestCase):
         self.assertEqual(provider.request.source_files, source_files)
         self.assertIs(provider.request.source_files[0], source_files[0])
         self.assertIs(provider.request.source_files[1], source_files[1])
+
+    def test_provider_receives_redacted_error_while_classification_uses_original(self) -> None:
+        provider = CapturingProvider()
+        engine = DiagnosisEngine(config=AIConfig(gemini_api_key="test-key"), provider=provider)
+        raw_error = (
+            "Traceback (most recent call last):\n"
+            '  File "main.py", line 7, in <module>\n'
+            '    API_KEY = "engine-secret-value"\n'
+            "Authorization: Bearer engine-bearer-value\n"
+            "NameError: name 'missing' is not defined"
+        )
+        expected_classification = classify_error(raw_error)
+
+        with patch("ai.engine.classify_error", wraps=classify_error) as classify_spy:
+            result = engine.diagnose(raw_error, include_environment=False)
+
+        self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
+        classify_spy.assert_called_once_with(raw_error)
+        assert provider.request is not None
+        request = provider.request
+        for secret in ("engine-secret-value", "engine-bearer-value"):
+            self.assertNotIn(secret, request.error_text)
+        self.assertIn('  File "main.py", line 7, in <module>', request.error_text)
+        self.assertIn("Traceback (most recent call last):", request.error_text)
+        self.assertIn("NameError: name 'missing' is not defined", request.error_text)
+        self.assertEqual(
+            request.environment_context["error_classification"], expected_classification
+        )
+
+    def test_redaction_does_not_log_raw_error_secrets(self) -> None:
+        provider = CapturingProvider()
+        engine = DiagnosisEngine(config=AIConfig(gemini_api_key="test-key"), provider=provider)
+        secret = "log-check-secret-value"
+        raw_error = f'API_KEY="{secret}"\nValueError: demo failure'
+
+        with patch.object(logging.Logger, "_log") as log_call:
+            result = engine.diagnose(raw_error, include_environment=False)
+
+        self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
+        log_call.assert_not_called()
+        assert provider.request is not None
+        self.assertNotIn(secret, provider.request.error_text)
+        self.assertIn("ValueError: demo failure", provider.request.error_text)
 
     def test_invalid_source_context_follows_existing_safe_validation_path(self) -> None:
         provider = CapturingProvider()

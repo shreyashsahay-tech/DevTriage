@@ -15,16 +15,16 @@ The public dashboard does not scan a visitor's computer, display the hosting ser
 
 ## Architecture and data flow
 
-The public dashboard validates the error length and any selected source files, then calls `DiagnosisEngine` with environment scanning explicitly disabled. The engine classifies the error, retains supplied source context, and requests a Redis usage lease before calling Gemini. Redis receives only usage counters and temporary lease identifiers. It does not receive error text, source code, or API keys.
+The public dashboard validates the error length and any selected source files, then calls `DiagnosisEngine` with environment scanning explicitly disabled. The engine classifies the original error text and uses best-effort heuristic redaction on both accepted source files and a copy of the error text before sending a `DiagnosisRequest` to Gemini. It requests a Redis usage lease before calling Gemini. Redis receives only usage counters and temporary lease identifiers. It does not receive error text, source code, or API keys.
 
 ```mermaid
 flowchart TD
     User[Visitor] -->|Error text and optional source files| UI[Streamlit dashboard]
-    UI -->|Validate and redact| Source[ai.source_context]
+    UI -->|Validate source files| Source[ai.source_context]
     UI -->|include_environment false| Engine[DiagnosisEngine]
     UI -->|10-second per-session cooldown| Engine
     Engine -->|Atomic quota and concurrency admission| Redis[(Upstash Redis REST)]
-    Engine -->|DiagnosisRequest| Gemini[Gemini provider]
+    Engine -->|DiagnosisRequest with redacted error copy and source files| Gemini[Gemini provider]
     Gemini -->|Structured JSON| Validate[Pydantic validation]
     Validate --> UI
     UI -->|Show result or safe failure; after either outcome reset uploader and rerun| User
@@ -134,23 +134,23 @@ python -m streamlit run app.py --server.port 8502
 
 1. Paste an error or traceback into the multiline error field. Inputs are limited to 20,000 characters.
 2. Optionally open **Add source files** and select supported source files.
-3. Review accepted or skipped file feedback and the provider disclosure.
+3. Review accepted or skipped file feedback and the privacy notice.
 4. Select **Diagnose error**. The dashboard shows a loading indicator, then the diagnosis or a safe error/capacity message.
 5. Review the summary, likely root causes, evidence, recommended steps, suggested commands, and limitations.
 
 The language/category/severity line is a heuristic classification from the submitted error text, not a confirmed Gemini finding. Diagnosis results persist across ordinary reruns and clear when relevant input changes.
 
-## Source-code handling and security
+## Error-text, source-code handling, and security
 
-Accepted source code is sent to the configured Gemini provider only when diagnosis is requested. Do not upload code you are not authorized to share with that provider.
+Pasted error text and any accepted source files are sent to Google Gemini only when diagnosis is requested. Do not submit credentials, API keys, passwords, tokens, or other sensitive information. Secret redaction is heuristic and best-effort; no automated redaction can guarantee that every credential format is detected or removed.
 
 Supported extensions include `.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.java`, `.c`, `.cpp`, `.h`, `.hpp`, `.cs`, `.go`, `.rs`, `.rb`, `.php`, `.swift`, `.kt`, `.sh`, `.sql`, `.html`, and `.css`.
 
 Streamlit rejects individual uploads larger than 1 MB at the server level (`.streamlit/config.toml`). The application has stricter source-context limits: at most five accepted files, 50 KB per file, and 100 KB total. It rejects unsupported extensions, sensitive filenames (including `.env` and common credential/private-key names), empty files, binary data, and invalid UTF-8. Uploaded filenames are reduced to basenames.
 
-Before constructing source context, DevTriage redacts recognizable secret assignments and token patterns, including common API-key, password, token, GitHub, AWS access-key, and bearer-token forms. This is heuristic redaction, not a complete secret scanner; unrecognized formats may remain. Review files before upload.
+Before constructing the diagnosis request, DevTriage applies best-effort heuristic redaction to source content and to a copy of the error text. Common recognizable forms include secret assignments, JSON-quoted sensitive keys, authorization headers, database-URL credentials, PEM private-key blocks, and common API-key, password, token, GitHub, AWS access-key, OpenAI, Stripe, Slack, and bearer-token patterns. This is heuristic redaction, not a complete secret scanner; unrecognized or encoded formats may remain. Review error text and files before submission, and do not submit credentials.
 
-Uploaded code is untrusted text. DevTriage does not execute, import, compile, or evaluate it. Source files are not written to disk or SQLite. While files are selected and diagnosis is running, Streamlit and the app hold upload bytes/source text in memory. After a diagnosis attempt, the dashboard rotates the uploader key and reruns to clear prior widget state; immediate erasure from process memory cannot be guaranteed.
+Uploaded code and pasted error text are untrusted text. DevTriage does not execute, import, compile, or evaluate them. Source files are not written to disk or SQLite. While files are selected and diagnosis is running, Streamlit and the app hold upload bytes/source text in memory. After a diagnosis attempt, the dashboard rotates the uploader key and reruns to clear prior widget state; immediate erasure from process memory cannot be guaranteed.
 
 ## Streamlit Community Cloud deployment
 
@@ -229,7 +229,7 @@ Run `python -m streamlit run app.py` from the repository root and inspect termin
 - Deterministic classification focuses on common Python, JavaScript/Node.js, and C++ signatures; other errors may remain unclassified.
 - The public diagnosis path intentionally excludes host environment scans. It cannot inspect a visitor’s computer or provide personal tool inventory.
 - Scanner, analyzer, diagnostics, and local SQLite history remain in the repository but are not exposed by the current public dashboard.
-- Source redaction is heuristic and cannot guarantee that all credentials are removed.
+- Error-text and source redaction is heuristic and cannot guarantee that all credentials are removed.
 - Exact source locations depend on information in submitted error/source context; DevTriage does not guarantee line-level localization.
 - The session cooldown is not an identity-based user limit. The Redis daily cap and concurrency limit are global to the configured database.
 - Community Cloud local filesystem data is not durable; local SQLite should not be treated as persistent hosted storage.
