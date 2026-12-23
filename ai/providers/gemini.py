@@ -18,6 +18,21 @@ logger = logging.getLogger(__name__)
 
 GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/"
 _GEMINI_API_HOSTNAME = "generativelanguage.googleapis.com"
+GEMINI_MAX_OUTPUT_TOKENS = 4096
+TOKEN_LIMIT_ERROR_MESSAGE = (
+    "Gemini response reached the output-token limit and was incomplete."
+)
+_BLOCKED_FINISH_REASONS = frozenset({
+    "SAFETY",
+    "RECITATION",
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "SPII",
+    "IMAGE_SAFETY",
+    "IMAGE_PROHIBITED_CONTENT",
+    "IMAGE_RECITATION",
+    "MODEL_ARMOR",
+})
 
 
 def validate_gemini_base_url(base_url: str) -> str:
@@ -94,8 +109,12 @@ class GeminiDiagnosisProvider(DiagnosisProvider):
                     system_instruction=SYSTEM_INSTRUCTION,
                     response_mime_type="application/json",
                     response_schema=self._gemini_response_schema(),
+                    max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS,
                 ),
             )
+            finish_failure = self._finish_reason_failure(response)
+            if finish_failure is not None:
+                return finish_failure
             response_text = getattr(response, "text", None)
             if not isinstance(response_text, str) or not response_text.strip():
                 return self._failure(DiagnosisStatus.ERROR, "Gemini returned an empty or blocked response.")
@@ -160,6 +179,51 @@ class GeminiDiagnosisProvider(DiagnosisProvider):
     def _gemini_response_schema(cls) -> dict[str, Any]:
         """Build a Gemini-compatible schema from the validated response model."""
         return cls._clean_schema_node(DiagnosisResult.model_json_schema())
+
+    @staticmethod
+    def _first_candidate_finish_reason(response: Any) -> str | None:
+        """Return the first candidate's normalized finish reason, if available."""
+        candidates = getattr(response, "candidates", None)
+        if not isinstance(candidates, (list, tuple)) or not candidates:
+            return None
+        candidate = candidates[0]
+        if isinstance(candidate, dict):
+            reason = candidate.get("finish_reason")
+        else:
+            reason = getattr(candidate, "finish_reason", None)
+        if reason is None:
+            return None
+        if isinstance(reason, str):
+            normalized = reason
+        else:
+            value = getattr(reason, "value", None)
+            name = getattr(reason, "name", None)
+            normalized = (
+                value if isinstance(value, str)
+                else name if isinstance(name, str)
+                else None
+            )
+        if not normalized:
+            return None
+        return normalized.strip().upper() or None
+
+    @classmethod
+    def _finish_reason_failure(cls, response: Any) -> DiagnosisResult | None:
+        """Reject abnormal finish reasons with safe messages before parsing."""
+        finish_reason = cls._first_candidate_finish_reason(response)
+        if finish_reason is None or finish_reason == "STOP":
+            return None
+        if finish_reason == "MAX_TOKENS":
+            return cls._failure(DiagnosisStatus.ERROR, TOKEN_LIMIT_ERROR_MESSAGE)
+        if finish_reason in _BLOCKED_FINISH_REASONS:
+            return cls._failure(
+                DiagnosisStatus.ERROR,
+                "Gemini returned an empty or blocked response.",
+            )
+        return cls._failure(
+            DiagnosisStatus.ERROR,
+            "Gemini returned a malformed or incomplete diagnosis.",
+        )
 
     @staticmethod
     def _classify_error(exc: Exception) -> DiagnosisResult:

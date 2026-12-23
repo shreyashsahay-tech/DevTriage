@@ -45,6 +45,7 @@ SAFE_PROVIDER_MESSAGES = {
     "Gemini request timed out.",
     "Gemini network request failed.",
     "Gemini returned a malformed or incomplete diagnosis.",
+    "Gemini response reached the output-token limit and was incomplete.",
     "Gemini returned an empty or blocked response.",
     "Gemini response did not contain a successful diagnosis.",
     "Gemini diagnosis failed.",

@@ -18,6 +18,8 @@ from ai.models import DiagnosisRequest, DiagnosisResult, DiagnosisStatus, Source
 from ai.providers.base import DiagnosisProvider
 from ai.providers.gemini import (
     GEMINI_API_BASE_URL,
+    GEMINI_MAX_OUTPUT_TOKENS,
+    TOKEN_LIMIT_ERROR_MESSAGE,
     GeminiDiagnosisProvider,
     validate_gemini_base_url,
 )
@@ -54,6 +56,107 @@ class GeminiProviderTests(unittest.TestCase):
         self.client.models.generate_content.return_value = response
         with patch.dict(sys.modules, self.modules):
             return GeminiDiagnosisProvider(self.config, self.client).diagnose(self.request)
+
+    def run_with_finish_reason(self, response_text: str | None, finish_reason: object):
+        response = py_types.SimpleNamespace(
+            text=response_text,
+            candidates=[py_types.SimpleNamespace(finish_reason=finish_reason)],
+        )
+        self.client.models.generate_content.return_value = response
+        with patch.dict(sys.modules, self.modules):
+            return GeminiDiagnosisProvider(self.config, self.client).diagnose(self.request)
+
+    @staticmethod
+    def valid_payload() -> dict[str, object]:
+        return {
+            "status": "success",
+            "summary": "The module is unavailable in the active environment.",
+            "confidence": 0.9,
+            "root_causes": [{
+                "title": "Missing dependency",
+                "explanation": "Hypothesis supported by the error.",
+                "confidence": 0.9,
+                "evidence_refs": [],
+            }],
+            "evidence": [],
+            "recommendations": [{
+                "text": "Check the active environment.",
+                "priority": 1,
+            }],
+            "limitations": [],
+        }
+
+    def test_generation_config_sets_exact_output_token_limit(self) -> None:
+        self.assertEqual(GEMINI_MAX_OUTPUT_TOKENS, 4096)
+        result = self.run_with_response(json.dumps(self.valid_payload()))
+        self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
+        config = self.client.models.generate_content.call_args.kwargs["config"]
+        self.assertEqual(config["max_output_tokens"], 4096)
+
+    def test_max_tokens_with_truncated_json_is_rejected_safely(self) -> None:
+        result = self.run_with_finish_reason(
+            '{"status": "success", "summary": "private-output-fragment',
+            genai_types.FinishReason.MAX_TOKENS,
+        )
+        self.assertEqual(result.status, DiagnosisStatus.ERROR)
+        self.assertEqual(result.error_message, TOKEN_LIMIT_ERROR_MESSAGE)
+        self.assertNotIn("private-output-fragment", result.model_dump_json())
+
+    def test_max_tokens_with_valid_json_is_still_rejected(self) -> None:
+        payload = self.valid_payload()
+        payload["summary"] = "private-output-marker"
+        result = self.run_with_finish_reason(
+            json.dumps(payload),
+            genai_types.FinishReason.MAX_TOKENS,
+        )
+        self.assertEqual(result.status, DiagnosisStatus.ERROR)
+        self.assertEqual(result.error_message, TOKEN_LIMIT_ERROR_MESSAGE)
+        self.assertNotIn("private-output-marker", result.model_dump_json())
+
+    def test_stop_finish_reason_accepts_valid_response(self) -> None:
+        result = self.run_with_finish_reason(
+            json.dumps(self.valid_payload()),
+            genai_types.FinishReason.STOP,
+        )
+        self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
+
+    def test_absent_candidate_metadata_retains_existing_validation_path(self) -> None:
+        valid_text = json.dumps(self.valid_payload())
+        responses = (
+            py_types.SimpleNamespace(text=valid_text),
+            py_types.SimpleNamespace(text=valid_text, candidates=[]),
+            py_types.SimpleNamespace(
+                text=valid_text,
+                candidates=[py_types.SimpleNamespace(finish_reason=None)],
+            ),
+            py_types.SimpleNamespace(
+                text=valid_text,
+                candidates=[py_types.SimpleNamespace()],
+            ),
+        )
+        for response in responses:
+            with self.subTest(response=repr(response)):
+                self.client.models.generate_content.return_value = response
+                with patch.dict(sys.modules, self.modules):
+                    result = GeminiDiagnosisProvider(self.config, self.client).diagnose(self.request)
+                self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
+
+    def test_blocked_and_abnormal_finish_reasons_are_rejected_safely(self) -> None:
+        payload = self.valid_payload()
+        payload["summary"] = "private-response-marker"
+        valid_text = json.dumps(payload)
+        cases = (
+            (genai_types.FinishReason.SAFETY, "Gemini returned an empty or blocked response."),
+            (genai_types.FinishReason.BLOCKLIST, "Gemini returned an empty or blocked response."),
+            (genai_types.FinishReason.MALFORMED_RESPONSE, "Gemini returned a malformed or incomplete diagnosis."),
+            ("OTHER", "Gemini returned a malformed or incomplete diagnosis."),
+        )
+        for finish_reason, expected in cases:
+            with self.subTest(finish_reason=finish_reason):
+                result = self.run_with_finish_reason(valid_text, finish_reason)
+                self.assertEqual(result.status, DiagnosisStatus.ERROR)
+                self.assertEqual(result.error_message, expected)
+                self.assertNotIn("private-response-marker", result.model_dump_json())
 
     def test_gemini_endpoint_accepts_only_official_https_endpoint(self) -> None:
         self.assertEqual(validate_gemini_base_url(GEMINI_API_BASE_URL), GEMINI_API_BASE_URL)

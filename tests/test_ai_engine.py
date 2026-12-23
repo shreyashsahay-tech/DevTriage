@@ -554,6 +554,19 @@ class DiagnosisEngineTests(unittest.TestCase):
         )
         self.assertEqual(result.error_message, "Gemini request timed out.")
 
+    def test_token_limit_provider_message_is_preserved(self) -> None:
+        message = "Gemini response reached the output-token limit and was incomplete."
+        provider = CapturingProvider(DiagnosisResult(
+            status=DiagnosisStatus.ERROR,
+            summary=message,
+            error_message=message,
+        ))
+        result = DiagnosisEngine(config=AIConfig(gemini_api_key="test-key"), provider=provider).diagnose(
+            "failure", scan_results=sample_scan()
+        )
+        self.assertEqual(result.status, DiagnosisStatus.ERROR)
+        self.assertEqual(result.error_message, message)
+
     def test_generic_provider_fallback_is_used_without_safe_message(self) -> None:
         provider = CapturingProvider(DiagnosisResult(status=DiagnosisStatus.ERROR))
         result = DiagnosisEngine(config=AIConfig(gemini_api_key="test-key"), provider=provider).diagnose(
