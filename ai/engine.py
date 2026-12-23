@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from ai.config import AIConfig
+from ai.input_limits import MAX_ERROR_LENGTH, combined_input_budget_message
 from ai.models import DiagnosisRequest, DiagnosisResult, DiagnosisStatus, EvidenceItem, SourceFileContext
 from ai.providers.base import DiagnosisProvider
 from ai.providers.gemini import GeminiDiagnosisProvider
@@ -20,7 +21,6 @@ from core.diagnostics import DiagnosticsEngine
 from core.scanner import ToolInfo, run_full_scan
 
 
-MAX_ERROR_LENGTH = 20_000
 TOOL_GROUPS = {
     "Python": {"python"},
     "JavaScript/Node.js": {"node.js", "npm"},
@@ -85,6 +85,12 @@ class DiagnosisEngine:
                 DiagnosisStatus.ERROR,
                 f"Error input is too long; the limit is {MAX_ERROR_LENGTH} characters.",
             )
+        try:
+            budget_message = combined_input_budget_message(error_text, source_files)
+        except Exception:
+            return self._failure(DiagnosisStatus.ERROR, "Unable to validate diagnosis input safely.")
+        if budget_message is not None:
+            return self._failure(DiagnosisStatus.ERROR, budget_message)
 
         cleaned_error = error_text.strip()
         classification = classify_error(cleaned_error)

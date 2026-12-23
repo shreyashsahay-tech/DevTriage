@@ -6,6 +6,13 @@ import streamlit as st
 # ---------------- MODULE IMPORTS ----------------
 
 from ai.engine import DiagnosisEngine, MAX_ERROR_LENGTH, classify_error
+from ai.input_limits import (
+    MAX_SOURCE_FILE_BYTES,
+    MAX_SOURCE_FILES,
+    MAX_TOTAL_INPUT_BYTES,
+    MAX_TOTAL_SOURCE_BYTES,
+    combined_input_budget_message,
+)
 from ai.models import DiagnosisStatus
 from ai.source_context import LANGUAGES, prepare_source_files
 from ai.usage_limiter import RedisUsageLimiter
@@ -74,13 +81,18 @@ with st.container(border=True):
         key="diagnosis_error_input",
         label_visibility="collapsed",
     )
+    st.caption(f"Error text limit: {MAX_ERROR_LENGTH:,} characters.")
     st.caption(
         "Privacy: Error text and any accepted source files are sent to Google Gemini "
         "only when you diagnose. Secret redaction is best-effort — do not paste credentials."
     )
     with st.expander("Add source files (optional)", expanded=False):
         st.caption("Python, JavaScript/TypeScript, Java, C/C++, C#, Go, Rust, Ruby, PHP, Swift, Kotlin, Shell, SQL, HTML, and CSS.")
-        st.caption("Up to 5 files · 50 KB each · 100 KB total. UTF-8 text only.")
+        st.caption(
+            f"Up to {MAX_SOURCE_FILES} files · {MAX_SOURCE_FILE_BYTES // 1024} KB each · "
+            f"{MAX_TOTAL_SOURCE_BYTES // 1024} KB total. Combined error and source content: "
+            f"{MAX_TOTAL_INPUT_BYTES // 1024} KB max. UTF-8 text only."
+        )
         uploaded_sources = st.file_uploader(
             "Source files",
             type=[extension.lstrip(".") for extension in LANGUAGES],
@@ -146,13 +158,20 @@ if st.button("Diagnose error", width="stretch", type="primary", key="diagnose_er
     elif len(error_input) > MAX_ERROR_LENGTH:
         st.warning(f"The limit is {MAX_ERROR_LENGTH} characters.", title="Input is too long")
     else:
-        now = time.monotonic()
-        last_attempt = st.session_state.get("last_diagnosis_attempt")
-        if last_attempt is not None and now - last_attempt < 10:
-            st.warning(f"Please wait {max(1, int(10 - (now - last_attempt)))} seconds before trying again.", title="Cooldown active")
+        try:
+            budget_message = combined_input_budget_message(error_input, source_files)
+        except Exception:
+            budget_message = "Unable to validate the error text and source files."
+        if budget_message is not None:
+            st.warning(budget_message, title="Input is too large")
         else:
-            st.session_state["last_diagnosis_attempt"] = now
-            _run_diagnosis(error_input, source_files)
+            now = time.monotonic()
+            last_attempt = st.session_state.get("last_diagnosis_attempt")
+            if last_attempt is not None and now - last_attempt < 10:
+                st.warning(f"Please wait {max(1, int(10 - (now - last_attempt)))} seconds before trying again.", title="Cooldown active")
+            else:
+                st.session_state["last_diagnosis_attempt"] = now
+                _run_diagnosis(error_input, source_files)
 
 if st.session_state.get("diagnosis_error_notice"):
     st.error(st.session_state["diagnosis_error_notice"])

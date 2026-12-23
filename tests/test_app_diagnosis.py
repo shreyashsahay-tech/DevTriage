@@ -11,6 +11,7 @@ from streamlit.testing.v1 import AppTest
 
 from ai.models import DiagnosisResult, DiagnosisStatus, EvidenceItem, Recommendation, RootCause
 from ai.engine import MAX_ERROR_LENGTH
+from ai.input_limits import MAX_TOTAL_INPUT_BYTES
 
 
 class AppDiagnosisTests(unittest.TestCase):
@@ -100,6 +101,46 @@ class AppDiagnosisTests(unittest.TestCase):
         self.app.button[0].click().run()
         self.assertIsNone(self.app.session_state["last_diagnosis_attempt"])
         self.assertEqual(self.engine.diagnose.call_count, 0)
+
+    def test_limit_captions_match_server_limits(self) -> None:
+        rendered = "\n".join(str(item.value) for item in self.app.caption)
+        self.assertIn(f"{MAX_ERROR_LENGTH:,} characters", rendered)
+        self.assertIn("Up to 5 files", rendered)
+        self.assertIn("50 KB each", rendered)
+        self.assertIn("100 KB total", rendered)
+        self.assertIn("112 KB max", rendered)
+
+    def test_combined_budget_at_limit_runs_diagnosis(self) -> None:
+        source_total = MAX_TOTAL_INPUT_BYTES - MAX_ERROR_LENGTH
+        first_size = 50 * 1024
+        second_size = source_total - first_size
+        self.app.file_uploader[0].upload(
+            "first.py", b"a" * first_size
+        ).upload(
+            "second.py", b"b" * second_size
+        ).run()
+        self.app.text_area[0].set_value("x" * MAX_ERROR_LENGTH)
+        self.app.button[0].click().run()
+
+        self.assertEqual(self.engine.diagnose.call_count, 1)
+        self.assertIsNotNone(self.app.session_state["last_diagnosis_attempt"])
+
+    def test_combined_budget_exceeded_blocks_before_engine_and_cooldown(self) -> None:
+        source_total = MAX_TOTAL_INPUT_BYTES - MAX_ERROR_LENGTH + 1
+        first_size = 50 * 1024
+        second_size = source_total - first_size
+        self.app.file_uploader[0].upload(
+            "first.py", b"a" * first_size
+        ).upload(
+            "second.py", b"b" * second_size
+        ).run()
+        self.app.text_area[0].set_value("x" * MAX_ERROR_LENGTH)
+        self.app.button[0].click().run()
+
+        self.assertEqual(self.engine.diagnose.call_count, 0)
+        self.assertIsNone(self.app.session_state["last_diagnosis_attempt"])
+        warning = "\n".join(str(item.value) for item in self.app.warning)
+        self.assertIn("112 KB", warning)
 
     def test_public_dashboard_hides_host_environment_and_scan_history(self) -> None:
         rendered = "\n".join(item.value for item in self.app.markdown)

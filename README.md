@@ -134,7 +134,7 @@ python -m streamlit run app.py --server.port 8502
 
 1. Paste an error or traceback into the multiline error field. Inputs are limited to 20,000 characters.
 2. Optionally open **Add source files** and select supported source files.
-3. Review accepted or skipped file feedback and the privacy notice.
+3. Review accepted or skipped file feedback and the privacy notice. Combined error text and accepted source content are limited to 112 KB (UTF-8 bytes).
 4. Select **Diagnose error**. The dashboard shows a loading indicator, then the diagnosis or a safe error/capacity message.
 5. Review the summary, likely root causes, evidence, recommended steps, suggested commands, and limitations.
 
@@ -146,7 +146,7 @@ Pasted error text and any accepted source files are sent to Google Gemini only w
 
 Supported extensions include `.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.java`, `.c`, `.cpp`, `.h`, `.hpp`, `.cs`, `.go`, `.rs`, `.rb`, `.php`, `.swift`, `.kt`, `.sh`, `.sql`, `.html`, and `.css`.
 
-Streamlit rejects individual uploads larger than 1 MB at the server level (`.streamlit/config.toml`). The application has stricter source-context limits: at most five accepted files, 50 KB per file, and 100 KB total. It rejects unsupported extensions, sensitive filenames (including `.env` and common credential/private-key names), empty files, binary data, and invalid UTF-8. Uploaded filenames are reduced to basenames.
+Streamlit rejects individual uploads larger than 1 MB at the server level (`.streamlit/config.toml`). The application has stricter source-context limits: at most five accepted files, 50 KB per file, 100 KB total, and 112 KB combined across the error text and accepted source content (UTF-8 bytes). It rejects unsupported extensions, sensitive filenames (including `.env` and common credential/private-key names), empty files, binary data, and invalid UTF-8. Uploaded filenames are reduced to basenames. Invalid or oversized inputs return a validation message instead of being silently truncated.
 
 Before constructing the diagnosis request, DevTriage applies best-effort heuristic redaction to source content and to a copy of the error text. Common recognizable forms include secret assignments, JSON-quoted sensitive keys, authorization headers, database-URL credentials, PEM private-key blocks, and common API-key, password, token, GitHub, AWS access-key, OpenAI, Stripe, Slack, and bearer-token patterns. This is heuristic redaction, not a complete secret scanner; unrecognized or encoded formats may remain. Review error text and files before submission, and do not submit credentials.
 
@@ -217,7 +217,7 @@ Confirm the owner’s configured credential and that the selected model is acces
 
 ### A source file is skipped
 
-Check the extension, sensitive filename, UTF-8 encoding, whether the file is empty/binary, and the five-file / 50 KB per-file / 100 KB total application limits. The Streamlit server also enforces a 1 MB per-file ceiling.
+Check the extension, sensitive filename, UTF-8 encoding, whether the file is empty/binary, the five-file / 50 KB per-file / 100 KB total application limits, and the 112 KB combined error-plus-source budget. The Streamlit server also enforces a 1 MB per-file ceiling.
 
 ### Streamlit does not start
 

@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from ai.source_context import (
+    MAX_SOURCE_FILES,
     MAX_SOURCE_FILE_BYTES,
     MAX_TOTAL_SOURCE_BYTES,
     prepare_source_files,
@@ -69,6 +70,12 @@ class SourceContextUploadTests(unittest.TestCase):
         self.assertIn("50 KB", feedback[0])
         self.assertEqual(upload.reads, 0)
 
+    def test_per_file_size_at_limit_is_accepted(self) -> None:
+        upload = MemoryUpload("max.py", b"x" * MAX_SOURCE_FILE_BYTES)
+        accepted, feedback = prepare_source_files([upload])
+        self.assertEqual(len(accepted), 1)
+        self.assertIn("Accepted max.py", feedback[0])
+
     def test_total_size_limit_skips_later_file(self) -> None:
         first = MemoryUpload("one.py", b"a" * MAX_SOURCE_FILE_BYTES)
         second = MemoryUpload("two.py", b"b" * MAX_SOURCE_FILE_BYTES)
@@ -80,11 +87,17 @@ class SourceContextUploadTests(unittest.TestCase):
         self.assertEqual(third.reads, 0)
 
     def test_maximum_accepted_file_count(self) -> None:
-        uploads = [MemoryUpload(f"file{i}.py", b"x") for i in range(6)]
+        uploads = [MemoryUpload(f"file{i}.py", b"x") for i in range(MAX_SOURCE_FILES + 1)]
         accepted, feedback = prepare_source_files(uploads)
-        self.assertEqual(len(accepted), 5)
-        self.assertIn("maximum of 5", feedback[-1])
+        self.assertEqual(len(accepted), MAX_SOURCE_FILES)
+        self.assertIn(f"maximum of {MAX_SOURCE_FILES}", feedback[-1])
         self.assertEqual(uploads[-1].reads, 0)
+
+    def test_maximum_file_count_at_limit_is_accepted(self) -> None:
+        uploads = [MemoryUpload(f"file{i}.py", b"x") for i in range(MAX_SOURCE_FILES)]
+        accepted, feedback = prepare_source_files(uploads)
+        self.assertEqual(len(accepted), MAX_SOURCE_FILES)
+        self.assertTrue(all(message.startswith("Accepted ") for message in feedback))
 
     def test_filename_uses_only_sanitized_basename(self) -> None:
         accepted, _ = prepare_source_files([MemoryUpload(r"C:\\work\\nested\\main.py", b"x = 1")])

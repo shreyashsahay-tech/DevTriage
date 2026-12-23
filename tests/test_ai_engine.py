@@ -9,6 +9,12 @@ from unittest.mock import Mock, patch
 
 from ai.config import AIConfig
 from ai.engine import DiagnosisEngine, MAX_ERROR_LENGTH, MISSING_GEMINI_KEY_MESSAGE, classify_error
+from ai.input_limits import (
+    MAX_SOURCE_FILE_BYTES,
+    MAX_TOTAL_INPUT_BYTES,
+    MAX_TOTAL_SOURCE_BYTES,
+    combined_input_bytes,
+)
 from ai.models import DiagnosisRequest, DiagnosisResult, DiagnosisStatus, SourceFileContext
 from ai.providers.base import DiagnosisProvider
 from core.scanner import ToolInfo
@@ -124,7 +130,7 @@ class DiagnosisEngineTests(unittest.TestCase):
         result = engine.diagnose("Example error", scan_results=sample_scan(), source_files=[object()])  # type: ignore[list-item]
 
         self.assertEqual(result.status, DiagnosisStatus.ERROR)
-        self.assertEqual(result.error_message, "Unable to collect environment diagnostics safely.")
+        self.assertEqual(result.error_message, "Unable to validate diagnosis input safely.")
         self.assertIsNone(provider.request)
 
     def test_empty_and_excessively_long_inputs_do_not_scan_or_call_provider(self) -> None:
@@ -139,6 +145,127 @@ class DiagnosisEngineTests(unittest.TestCase):
             with self.subTest(length=len(text)):
                 self.assertEqual(engine.diagnose(text).status, DiagnosisStatus.ERROR)
         self.assertEqual(scanned, [])
+        self.assertIsNone(provider.request)
+
+    def test_error_text_at_limit_is_accepted_and_admitted(self) -> None:
+        provider = CapturingProvider()
+        limiter = Mock()
+        limiter.acquire.return_value = "lease"
+        result = DiagnosisEngine(
+            config=AIConfig(gemini_api_key="test-key"),
+            provider=provider,
+            usage_limiter=limiter,
+        ).diagnose("x" * MAX_ERROR_LENGTH, include_environment=False)
+
+        self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
+        limiter.acquire.assert_called_once_with()
+        limiter.release.assert_called_once_with("lease")
+        assert provider.request is not None
+        self.assertEqual(len(provider.request.error_text), MAX_ERROR_LENGTH)
+
+    def test_excessively_long_error_is_rejected_before_admission_and_provider(self) -> None:
+        provider = CapturingProvider()
+        limiter = Mock()
+        result = DiagnosisEngine(
+            config=AIConfig(gemini_api_key="test-key"),
+            provider=provider,
+            usage_limiter=limiter,
+        ).diagnose("x" * (MAX_ERROR_LENGTH + 1), include_environment=False)
+
+        self.assertEqual(result.status, DiagnosisStatus.ERROR)
+        self.assertIn(str(MAX_ERROR_LENGTH), result.error_message or "")
+        limiter.acquire.assert_not_called()
+        self.assertIsNone(provider.request)
+
+    def test_budget_validation_exception_is_safe_and_rejected_before_admission_and_provider(self) -> None:
+        provider = CapturingProvider()
+        limiter = Mock()
+        with patch(
+            "ai.engine.combined_input_budget_message",
+            side_effect=RuntimeError("private validation detail"),
+        ):
+            result = DiagnosisEngine(
+                config=AIConfig(gemini_api_key="test-key"),
+                provider=provider,
+                usage_limiter=limiter,
+            ).diagnose("Example error", include_environment=False)
+
+        self.assertEqual(result.status, DiagnosisStatus.ERROR)
+        self.assertEqual(result.error_message, "Unable to validate diagnosis input safely.")
+        self.assertNotIn("private validation detail", result.model_dump_json())
+        limiter.acquire.assert_not_called()
+        self.assertIsNone(provider.request)
+
+    @staticmethod
+    def _source_files_for_total_bytes(total_bytes: int) -> list[SourceFileContext]:
+        first_size = min(total_bytes, MAX_SOURCE_FILE_BYTES)
+        second_size = total_bytes - first_size
+        files = [
+            SourceFileContext(
+                filename="first.py",
+                language="Python",
+                content="a" * first_size,
+            )
+        ]
+        if second_size:
+            files.append(
+                SourceFileContext(
+                    filename="second.py",
+                    language="Python",
+                    content="b" * second_size,
+                )
+            )
+        return files
+
+    def test_combined_budget_at_limit_is_accepted_and_admitted(self) -> None:
+        source_total = MAX_TOTAL_INPUT_BYTES - MAX_ERROR_LENGTH
+        self.assertLessEqual(source_total, MAX_TOTAL_SOURCE_BYTES)
+        source_files = self._source_files_for_total_bytes(source_total)
+        self.assertTrue(all(len(item.content.encode("utf-8")) <= MAX_SOURCE_FILE_BYTES for item in source_files))
+
+        provider = CapturingProvider()
+        limiter = Mock()
+        limiter.acquire.return_value = "lease"
+        result = DiagnosisEngine(
+            config=AIConfig(gemini_api_key="test-key"),
+            provider=provider,
+            usage_limiter=limiter,
+        ).diagnose(
+            "x" * MAX_ERROR_LENGTH,
+            source_files=source_files,
+            include_environment=False,
+        )
+
+        self.assertEqual(result.status, DiagnosisStatus.SUCCESS)
+        limiter.acquire.assert_called_once_with()
+        limiter.release.assert_called_once_with("lease")
+        assert provider.request is not None
+        self.assertEqual(
+            combined_input_bytes(provider.request.error_text, provider.request.source_files),
+            MAX_TOTAL_INPUT_BYTES,
+        )
+
+    def test_combined_budget_over_limit_is_rejected_before_admission_and_provider(self) -> None:
+        source_total = MAX_TOTAL_INPUT_BYTES - MAX_ERROR_LENGTH + 1
+        self.assertLessEqual(source_total, MAX_TOTAL_SOURCE_BYTES)
+        source_files = self._source_files_for_total_bytes(source_total)
+        self.assertTrue(all(len(item.content.encode("utf-8")) <= MAX_SOURCE_FILE_BYTES for item in source_files))
+
+        provider = CapturingProvider()
+        limiter = Mock()
+        result = DiagnosisEngine(
+            config=AIConfig(gemini_api_key="test-key"),
+            provider=provider,
+            usage_limiter=limiter,
+        ).diagnose(
+            "x" * MAX_ERROR_LENGTH,
+            source_files=source_files,
+            include_environment=False,
+        )
+
+        self.assertEqual(result.status, DiagnosisStatus.ERROR)
+        self.assertIn("112 KB", result.error_message or "")
+        limiter.acquire.assert_not_called()
         self.assertIsNone(provider.request)
 
     def test_representative_error_classification(self) -> None:

@@ -6,12 +6,13 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
+from ai.input_limits import (
+    MAX_SOURCE_FILES,
+    MAX_SOURCE_FILE_BYTES,
+    MAX_TOTAL_SOURCE_BYTES,
+)
 from ai.models import SourceFileContext
 
-
-MAX_SOURCE_FILES = 5
-MAX_SOURCE_FILE_BYTES = 50 * 1024
-MAX_TOTAL_SOURCE_BYTES = 100 * 1024
 
 LANGUAGES = {
     ".py": "Python", ".js": "JavaScript", ".jsx": "JavaScript JSX",
@@ -142,10 +143,16 @@ def prepare_source_files(uploaded_files: Iterable[Any] | None) -> tuple[list[Sou
 
         declared_size = getattr(uploaded, "size", None)
         if isinstance(declared_size, int) and declared_size > MAX_SOURCE_FILE_BYTES:
-            feedback.append(f"Skipped {filename}: file exceeds the 50 KB per-file limit.")
+            feedback.append(
+                f"Skipped {filename}: file exceeds the "
+                f"{MAX_SOURCE_FILE_BYTES // 1024} KB per-file limit."
+            )
             continue
         if isinstance(declared_size, int) and total_bytes + declared_size > MAX_TOTAL_SOURCE_BYTES:
-            feedback.append(f"Skipped {filename}: total source content exceeds the 100 KB limit.")
+            feedback.append(
+                f"Skipped {filename}: total source content exceeds the "
+                f"{MAX_TOTAL_SOURCE_BYTES // 1024} KB limit."
+            )
             continue
 
         try:
@@ -157,10 +164,16 @@ def prepare_source_files(uploaded_files: Iterable[Any] | None) -> tuple[list[Sou
             feedback.append(f"Skipped {filename}: file data is not binary-safe text input.")
             continue
         if len(raw) > MAX_SOURCE_FILE_BYTES:
-            feedback.append(f"Skipped {filename}: file exceeds the 50 KB per-file limit.")
+            feedback.append(
+                f"Skipped {filename}: file exceeds the "
+                f"{MAX_SOURCE_FILE_BYTES // 1024} KB per-file limit."
+            )
             continue
         if total_bytes + len(raw) > MAX_TOTAL_SOURCE_BYTES:
-            feedback.append(f"Skipped {filename}: total source content exceeds the 100 KB limit.")
+            feedback.append(
+                f"Skipped {filename}: total source content exceeds the "
+                f"{MAX_TOTAL_SOURCE_BYTES // 1024} KB limit."
+            )
             continue
         if not raw:
             feedback.append(f"Skipped {filename}: file is empty.")
